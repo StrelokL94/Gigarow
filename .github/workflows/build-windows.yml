@@ -11,8 +11,8 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       - name: Install
@@ -29,7 +29,8 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\installer.iss
-      - name: MSIX for the Microsoft Store
+      - name: MSIX for the Microsoft Store (optional; needs the Store identity in AppxManifest.xml)
+        continue-on-error: true
         shell: pwsh
         run: ./packaging/msix/build_msix.ps1
       # Optional: sign the Setup.exe for direct downloads (Store MSIX is signed by Microsoft).
