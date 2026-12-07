@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gigarow – the spreadsheet for huge CSV files</title>
+<meta name="description" content="Open 5 GB CSV files in seconds. Excel formulas, filters, pivot tables and cleaning tools on every CPU core. Your data never leaves your PC.">
+<link rel="icon" href="icon.png">
+<style>
+  :root { --accent:#2457c5; --accent2:#1b3f94; --ink:#1f2328; --muted:#5f6670; --soft:#f5f7fb; --line:#e3e7ee; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Segoe UI", system-ui, -apple-system, Roboto, sans-serif; color:var(--ink); line-height:1.55; }
+  a { color:var(--accent); text-decoration:none; }
+  .wrap { max-width:1120px; margin:0 auto; padding:0 24px; }
+  header { position:sticky; top:0; background:rgba(255,255,255,.92); backdrop-filter:blur(8px); border-bottom:1px solid var(--line); z-index:5; }
+  header .wrap { display:flex; align-items:center; gap:16px; height:64px; }
+  header img { width:34px; height:34px; }
+  header b { font-size:20px; }
+  header nav { margin-left:auto; display:flex; gap:22px; align-items:center; }
+  header nav a { color:var(--ink); font-size:15px; }
+  .btn { display:inline-block; background:var(--accent); color:#fff !important; padding:11px 22px; border-radius:8px; font-weight:600; }
+  .btn:hover { background:var(--accent2); }
+  .btn.ghost { background:transparent; color:var(--accent) !important; border:1px solid var(--accent); }
+  .hero { padding:72px 0 40px; background:linear-gradient(180deg,#eef3fd 0%,#fff 100%); }
+  .hero h1 { font-size:48px; line-height:1.1; margin:0 0 18px; letter-spacing:-.5px; max-width:760px; }
+  .hero p.lead { font-size:20px; color:var(--muted); max-width:700px; margin:0 0 28px; }
+  .hero .cta { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  .hero small { color:var(--muted); display:block; margin-top:12px; }
+  .shot { margin-top:44px; border-radius:12px; border:1px solid var(--line); box-shadow:0 20px 60px rgba(20,40,90,.18); width:100%; }
+  section { padding:72px 0; }
+  h2 { font-size:32px; margin:0 0 12px; letter-spacing:-.3px; }
+  .sub { color:var(--muted); font-size:18px; margin:0 0 36px; max-width:720px; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:16px; }
+  .stat { background:var(--soft); border-radius:12px; padding:22px; }
+  .stat b { font-size:30px; display:block; color:var(--accent2); }
+  .grid { display:grid; grid-template-columns:repeat(3,1fr); gap:18px; }
+  .card { border:1px solid var(--line); border-radius:12px; padding:22px; background:#fff; }
+  .card h3 { margin:0 0 8px; font-size:18px; }
+  .card p { margin:0; color:var(--muted); font-size:15px; }
+  .alt { background:var(--soft); }
+  details { border-bottom:1px solid var(--line); padding:14px 0; }
+  summary { cursor:pointer; font-weight:600; }
+  footer { padding:36px 0; color:var(--muted); font-size:14px; border-top:1px solid var(--line); }
+  @media (max-width:860px) { .grid,.stats { grid-template-columns:1fr; } .hero h1 { font-size:34px; } header nav a:not(.btn) { display:none; } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <img src="icon.png" alt=""><b>Gigarow</b>
+  <nav><a href="#features">Features</a><a href="#free">Open source</a><a href="#faq">FAQ</a>
+       <a class="btn" href="#download">Download free</a></nav>
+</div></header>
+
+<div class="hero"><div class="wrap">
+  <h1>Open 5&nbsp;GB CSV files in seconds. Work on them like in Excel.</h1>
+  <p class="lead">Gigarow is a spreadsheet for files Excel can't open: hundreds of millions of rows, Excel formulas,
+     filters, pivot tables and cleaning tools – on every CPU core. Your data never leaves your PC.</p>
+  <div class="cta"><a class="btn" id="download" href="https://github.com/StrelokL94/Gigarow/releases/latest">Download for Windows – free</a>
+     <a class="btn ghost" href="https://github.com/StrelokL94/Gigarow">Source code on GitHub</a></div>
+  <small>Windows 10 and 11 · English and Spanish · free and open source · no account, no cloud</small>
+  <img class="shot" src="screenshot.png" alt="Gigarow with one million rows, a filter, a formula column and the column profile">
+</div></div>
+
+<section><div class="wrap">
+  <div class="stats">
+    <div class="stat"><b>1,048,576</b>rows is where Excel stops. Gigarow keeps going.</div>
+    <div class="stat"><b>0.1 s</b>to fill a formula down 1 million rows</div>
+    <div class="stat"><b>&lt; 1 GB</b>of memory to sort a 70-million-row file</div>
+    <div class="stat"><b>100 %</b>offline – your files stay on your computer</div>
+  </div>
+</div></section>
+
+<section id="features" class="alt"><div class="wrap">
+  <h2>Everything you do in Excel – on files of any size</h2>
+  <p class="sub">If you know Excel, you already know Gigarow: the same ribbon, formula bar, fill handle and filters.</p>
+  <div class="grid">
+    <div class="card"><h3>Excel formulas</h3><p>SUM, IF, XLOOKUP, COUNTIFS, UNIQUE, FILTER and 100 more, in English or Spanish. Click cells to build references, drag the fill handle, F4 for $.</p></div>
+    <div class="card"><h3>Filters like Excel</h3><p>A ▾ button on every column: tick values, search, Text/Number/Date filters, Top 10, above average.</p></div>
+    <div class="card"><h3>Get data from anywhere</h3><p>CSV, Excel, Parquet, JSON, a whole folder of monthly files, SQL Server, MySQL, PostgreSQL, web pages, the clipboard.</p></div>
+    <div class="card"><h3>Clean messy data</h3><p>Trim spaces, fix case, fill blanks, split and merge columns, and fix "Madrid / madrid / Madird" in one click.</p></div>
+    <div class="card"><h3>PivotTables and charts</h3><p>Drag fields into Rows, Columns and Values. Charts, conditional formatting, data bars and colour scales.</p></div>
+    <div class="card"><h3>Compare and query</h3><p>See what changed between last month's file and this month's. Run SQL across your open sheets.</p></div>
+    <div class="card"><h3>Repeat it automatically</h3><p>Every step is recorded as a recipe. Run it on next month's file – or schedule it to run by itself.</p></div>
+    <div class="card"><h3>Never lose work</h3><p>Project files keep formulas, filters and formats. Auto-save and crash recovery are built in.</p></div>
+    <div class="card"><h3>Fast on any PC</h3><p>Built on the Polars engine: every CPU core, and files bigger than your RAM stay on disk.</p></div>
+  </div>
+</div></section>
+
+<section id="free"><div class="wrap">
+  <h2>Free. Open source. For everyone.</h2>
+  <p class="sub">Gigarow is free for personal and business use, with every feature and every update. The full
+     source code is on GitHub under the MIT licence: read it, build it yourself, report bugs or improve it.</p>
+  <div class="cta"><a class="btn" href="https://github.com/StrelokL94/Gigarow/releases/latest">Download the latest version</a>
+     <a class="btn ghost" href="https://github.com/StrelokL94/Gigarow/issues">Report a bug or ask for a feature</a></div>
+</div></section>
+
+<section id="faq" class="alt"><div class="wrap">
+  <h2>Questions</h2>
+  <details><summary>How big can my files be?</summary><p>Files that fit in memory open in RAM for instant editing. Larger files open in large-file mode: the data stays on disk and only what you look at is read. We test with 70-million-row, multi-gigabyte files.</p></details>
+  <details><summary>Does my data go to the cloud?</summary><p>No. Gigarow works fully offline. The only internet use is an optional update check and connections you choose (databases, web pages).</p></details>
+  <details><summary>Can I open and save Excel files?</summary><p>Yes – .xlsx/.xls/.ods open with every sheet as a tab, and you can save as .xlsx (split over several sheets past Excel's row limit), CSV, CSV for Excel, TSV or Parquet.</p></details>
+  <details><summary>Is it really free?</summary><p>Yes – free for personal and business use, with no trial, no account and no ads. It is open source under the MIT licence.</p></details>
+  <details><summary>Mac or Linux?</summary><p>The installer is for Windows. On Mac and Linux you can run Gigarow from the source code with Python (see the README on GitHub).</p></details>
+</div></section>
+
+<footer><div class="wrap">Gigarow · free and open source (MIT) · <a href="https://github.com/StrelokL94/Gigarow">GitHub</a> · <a href="https://github.com/StrelokL94/Gigarow/issues">Issues</a></div></footer>
+</body>
+</html>

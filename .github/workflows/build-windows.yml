@@ -1,0 +1,46 @@
+name: build-windows
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # to publish the installer on the Releases page
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Tests
+        run: python -m pytest -q
+      - name: PyInstaller
+        run: pyinstaller packaging/Gigarow.spec --noconfirm
+      - name: Smoke test (the exe starts and opens sample data)
+        run: python tests/smoke_exe.py dist/Gigarow/Gigarow.exe
+      - name: Inno Setup installer
+        run: |
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\installer.iss
+      - name: MSIX for the Microsoft Store
+        shell: pwsh
+        run: ./packaging/msix/build_msix.ps1
+      # Optional: sign the Setup.exe for direct downloads (Store MSIX is signed by Microsoft).
+      # - name: Sign
+      #   run: signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f cert.pfx /p ${{ secrets.CERT_PASSWORD }} Output\*.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Gigarow-windows
+          path: Output/*
+      - name: Publish on the Releases page (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: Output/*.exe

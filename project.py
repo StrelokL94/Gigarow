@@ -1,0 +1,153 @@
+"""Gigarow project files (*.gigarow): every open sheet with its data, formulas, filters, sorting, number formats,
+column widths, conditional formatting and frozen/hidden columns, in one file.
+
+The file is a zip: manifest.json + one Parquet file per sheet (+ one per filled-formula range). Parquet is already
+compressed, so members are stored. Also used for auto-save / crash recovery.
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import zipfile
+
+import polars as pl
+
+from cellrefs import shared_key
+from engine import RID, Document
+
+FORMAT = "gigarow-project"
+EXT = ".gigarow"
+
+
+def _write_data(doc, path):
+    if getattr(doc, "large", False):
+        doc.commit()
+        doc._plan(overlay=True).sort(RID).drop(RID).sink_parquet(path)
+    else:
+        doc.commit()
+        doc.base.drop(RID).write_parquet(path)
+
+
+def sheet_state(sheet) -> dict:
+    """What the grid shows on top of the data (kept with the project)."""
+    g = sheet.grid
+    return {"widths": dict(g.colw), "formats": dict(g.formats), "zoom": g.zoom,
+            "cond": list(getattr(sheet.doc, "cond_formats", []) or []),
+            "frozen_cols": getattr(g, "frozen_cols", 0), "hidden": sorted(getattr(g, "hidden", set()) or [])}
+
+
+def save(path: str, items, progress=None) -> int:
+    """items: [(doc, state dict)]. Writes atomically. Returns the number of sheets."""
+    tmpdir = tempfile.mkdtemp(prefix="gigarow-save-")
+    manifest = {"format": FORMAT, "version": 1, "sheets": []}
+    files = []
+    try:
+        for i, (doc, state) in enumerate(items):
+            if progress:
+                progress(i, doc.title)
+            data = f"sheet{i}.parquet"
+            _write_data(doc, os.path.join(tmpdir, data))
+            files.append(data)
+            regions = []
+            for k, r in enumerate(doc.regions):
+                rf = f"sheet{i}-range{k}.parquet"
+                pl.DataFrame({"rid": r["rids"].cast(pl.UInt32)}).write_parquet(os.path.join(tmpdir, rf))
+                files.append(rf)
+                regions.append({"col": r["col"], "text": r["text"], "anchor": int(r["anchor"]), "rids": rf})
+            manifest["sheets"].append({
+                "title": doc.title, "data": data, "large": bool(getattr(doc, "large", False)),
+                "source": getattr(doc, "source", None) if isinstance(getattr(doc, "source", None), str) else None,
+                "query": getattr(doc, "query", None), "separator": getattr(doc, "separator", ","),
+                "formulas": dict(doc.formulas),
+                "formula_anchor": {c: a for c, a in doc.formula_anchor.items()},
+                "regions": regions, "filter": doc.filter_text, "sort": [list(x) for x in (doc.sort_spec or [])],
+                "col_filters": getattr(doc, "col_filters", {}) or {}, "recipe": list(getattr(doc, "recipe", []) or []),
+                "state": state or {},
+            })
+        out = path + ".tmp-gigarow"
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+            z.writestr("manifest.json", json.dumps(manifest, default=str, indent=1))
+            for f in files:
+                z.write(os.path.join(tmpdir, f), f)
+        os.replace(out, path)
+    finally:
+        for f in os.listdir(tmpdir):
+            try:
+                os.remove(os.path.join(tmpdir, f))
+            except OSError:
+                pass
+        try:
+            os.rmdir(tmpdir)
+        except OSError:
+            pass
+    return len(items)
+
+
+def _restore(doc, sh, z):
+    doc.formulas = dict(sh.get("formulas") or {})
+    doc.formula_anchor = {c: a for c, a in (sh.get("formula_anchor") or {}).items()}
+    doc.regions = []
+    for r in sh.get("regions") or []:
+        with z.open(r["rids"]) as f:
+            rids = pl.read_parquet(f).get_column("rid").cast(pl.UInt32)
+        doc.regions.append({"col": r["col"], "text": r["text"], "anchor": r["anchor"], "rids": rids,
+                            "key": shared_key(r["text"], r["anchor"], doc.columns.index(r["col"]))
+                            if r["col"] in doc.columns else None})
+    for c, t in doc.formulas.items():
+        try:
+            _, comp = doc._compile_info(t, doc.formula_anchor.get(c))
+            doc.formula_deps[c] = comp.deps
+            if hasattr(doc, "formula_agg"):
+                doc.formula_agg[c] = comp.has_agg
+        except Exception:  # noqa: BLE001  (a broken formula is reported on recalculation)
+            doc.formula_deps[c] = set()
+    if sh.get("sort"):
+        doc.set_sort([tuple(x) for x in sh["sort"]])
+    if sh.get("filter"):
+        doc.set_filter(sh["filter"])
+    doc.col_filters = sh.get("col_filters") or {}
+    doc.cond_formats = (sh.get("state") or {}).get("cond", [])
+    doc.col_formats = (sh.get("state") or {}).get("formats", {})
+    doc.query = sh.get("query")
+    doc.source = sh.get("source")
+    doc.recipe = list(sh.get("recipe") or [])
+    doc.undo_stack, doc.redo_stack = [], []
+    doc.dirty = False
+    return doc
+
+
+def load(path: str, cache_dir: str | None = None):
+    """Returns [(doc, state)]. Large sheets are opened in large-file mode from an extracted copy."""
+    out = []
+    with zipfile.ZipFile(path) as z:
+        manifest = json.loads(z.read("manifest.json"))
+        if manifest.get("format") != FORMAT:
+            raise ValueError("This is not a Gigarow project file.")
+        for sh in manifest["sheets"]:
+            if sh.get("large"):
+                from largefile import DiskDocument, cache_dir as cdir
+                target = os.path.join(cache_dir or cdir(), f"project-{os.getpid()}-{sh['data']}")
+                with z.open(sh["data"]) as src, open(target, "wb") as dst:
+                    while True:
+                        b = src.read(16 << 20)
+                        if not b:
+                            break
+                        dst.write(b)
+                doc = DiskDocument.open(target)
+                doc.title = sh["title"]
+                doc.path = None
+            else:
+                with z.open(sh["data"]) as f:
+                    df = pl.read_parquet(f)
+                doc = Document(df, title=sh["title"], separator=sh.get("separator", ","))
+            doc.project_path = path
+            out.append((_restore(doc, sh, z), sh.get("state") or {}))
+    return out
+
+
+def recovery_dir() -> str:
+    from largefile import cache_dir
+    d = os.path.join(cache_dir(), "recovery")
+    os.makedirs(d, exist_ok=True)
+    return d

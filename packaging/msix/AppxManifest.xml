@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Microsoft Store package. Identity Name/Publisher must be copied from Partner Center
+     (Product management > Product identity) before building. The Store re-signs the package for free. -->
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap rescap">
+  <Identity Name="REPLACE.WithPartnerCenterName" Publisher="CN=REPLACE-WITH-PARTNER-CENTER-PUBLISHER-ID"
+            Version="1.2.0.0" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>Gigarow</DisplayName>
+    <PublisherDisplayName>Gigarow contributors</PublisherDisplayName>
+    <Logo>assets\icon_150.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.17763.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources><Resource Language="en-us"/><Resource Language="es-es"/></Resources>
+  <Applications>
+    <Application Id="Gigarow" Executable="Gigarow.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Gigarow" Description="Spreadsheet for huge CSV files"
+                          BackgroundColor="transparent" Square150x150Logo="assets\icon_150.png"
+                          Square44x44Logo="assets\icon_44.png"/>
+      <Extensions>
+        <uap:Extension Category="windows.fileTypeAssociation">
+          <uap:FileTypeAssociation Name="tabular">
+            <uap:SupportedFileTypes>
+              <uap:FileType>.csv</uap:FileType><uap:FileType>.tsv</uap:FileType><uap:FileType>.parquet</uap:FileType>
+            </uap:SupportedFileTypes>
+          </uap:FileTypeAssociation>
+        </uap:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+</Package>

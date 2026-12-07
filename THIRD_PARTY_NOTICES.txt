@@ -1,0 +1,51 @@
+THIRD-PARTY SOFTWARE NOTICES
+
+This application includes the following third-party components. Each is the
+property of its respective authors and is used under the licence shown.
+
+------------------------------------------------------------------------------
+Qt for Python (PySide6, Shiboken6) and the Qt libraries
+Copyright (C) The Qt Company Ltd. and other contributors
+Licence: GNU Lesser General Public License v3.0 (LGPL-3.0)
+https://www.qt.io/qt-for-python  -  https://www.gnu.org/licenses/lgpl-3.0.html
+
+The Qt/PySide6 libraries are shipped unmodified as separate dynamic libraries
+(DLL/.pyd files) in the installation folder, so you may replace them with your
+own compatible build. The complete corresponding source code of the exact Qt
+and PySide6 versions used is available from https://download.qt.io and
+https://code.qt.io, or from the publisher on request (see the About box) for
+at least three years from the date you obtained this program.
+A copy of the LGPL-3.0 and the GPL-3.0 it refers to is included in the
+"licenses" folder of the installation.
+
+------------------------------------------------------------------------------
+Polars - Copyright (c) Ritchie Vink and contributors
+Licence: MIT  https://github.com/pola-rs/polars/blob/main/LICENSE
+
+------------------------------------------------------------------------------
+psutil - Copyright (c) Giampaolo Rodola
+Licence: BSD-3-Clause  https://github.com/giampaolo/psutil
+
+------------------------------------------------------------------------------
+Python - Copyright (c) Python Software Foundation
+Licence: PSF License Agreement  https://docs.python.org/3/license.html
+
+------------------------------------------------------------------------------
+PyInstaller bootloader - used under the GPL-2.0 with the PyInstaller
+bootloader exception, which allows distributing commercial applications.
+https://pyinstaller.org/en/stable/license.html
+
+MIT LICENCE TEXT (Polars)
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions: The above copyright notice and this
+permission notice shall be included in all copies or substantial portions of
+the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND.
+
+Lucide icons - Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022
+as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
+Contributors 2022.
+Licence: ISC  (full text in licenses/LUCIDE-ISC.txt)  https://lucide.dev
