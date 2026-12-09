@@ -107,6 +107,30 @@ def folder_files(folder: str, kind: str = "csv", recursive: bool = False) -> lis
     return sorted(files, key=lambda f: f.lower())
 
 
+def resolve_folder_opts(files, opts=None):
+    """One delimiter / encoding for the whole folder. 'Automatic' is decided once (majority vote over the
+    first files) instead of per file, so every file is read the same way as the preview."""
+    import dataclasses
+    from collections import Counter
+    from engine import _sample, detect_encoding, sniff_delimiter
+    opts = opts or LoadOptions()
+    if opts.separator and opts.encoding:
+        return opts
+    seps, encs = Counter(), Counter()
+    for f in files[:5]:
+        try:
+            if f.lower().endswith((".parquet", ".pq")):
+                continue
+            raw = _sample(f, 1 << 18)
+            enc = opts.encoding or detect_encoding(raw)
+            encs[enc] += 1
+            seps[sniff_delimiter(raw.decode("utf-8" if "utf8" in enc else enc, errors="replace"))] += 1
+        except Exception:  # noqa: BLE001
+            continue
+    return dataclasses.replace(opts, separator=opts.separator or (seps.most_common(1)[0][0] if seps else None),
+                               encoding=opts.encoding or (encs.most_common(1)[0][0] if encs else None))
+
+
 def _read_one(path, kind, opts, n_rows=None):
     if kind == "csv":
         return read_table(path, opts, n_rows=n_rows)[0]
@@ -121,6 +145,8 @@ def _read_one(path, kind, opts, n_rows=None):
 def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None) -> pl.DataFrame:
     """Stack files that have the same (or similar) columns; columns missing in a file are left empty."""
     frames = []
+    if kind == "csv":
+        opts = resolve_folder_opts(files, opts)
     for f in files:
         df = _read_one(f, kind, opts, n_rows)
         if add_name:
@@ -138,15 +164,17 @@ def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None) -> 
     return out.head(n_rows) if n_rows else out
 
 
-def combine_folder_large(files, kind="csv", add_name=True):
+def combine_folder_large(files, kind="csv", add_name=True, opts=None):
     """Folders too big for memory: every file is converted on disk, then streamed into one Parquet file
     and opened in large-file mode."""
     from largefile import DiskDocument, _new_path, convert_to_cache
     from engine import RID
     scans = []
+    if kind == "csv":
+        opts = resolve_folder_opts(files, opts)
     for f in files:
         if kind in ("csv", "parquet"):
-            cache, _info = convert_to_cache(f)
+            cache, _info = convert_to_cache(f, opts if kind == "csv" else None)
             lf = pl.scan_parquet(cache).drop(RID)
         else:
             lf = _read_one(f, kind, None).lazy()
@@ -751,6 +779,33 @@ class FolderDialog(_Base):
         row.addWidget(self.add_name)
         row.addStretch(1)
         self.v.addLayout(row)
+        r2 = QHBoxLayout()
+        self.enc = QComboBox()
+        for name, _ in CsvImportDialog.ENCODINGS:
+            self.enc.addItem(tr(name))
+        self.sep = QComboBox()
+        for name, _ in CsvImportDialog.SEPS:
+            self.sep.addItem(tr(name))
+        self.custom = QLineEdit()
+        self.custom.setMaxLength(1)
+        self.custom.setFixedWidth(40)
+        self.custom.hide()
+        self.header = QCheckBox(tr("First row has headers"))
+        self.header.setChecked(True)
+        self.dec = QCheckBox(tr("Decimal comma (1.234,56)"))
+        self.types = QComboBox()
+        self.types.addItems([tr("Based on the data"), tr("Do not detect data types (all text)")])
+        for lab, w in (("File origin:", self.enc), ("Delimiter:", self.sep)):
+            r2.addWidget(QLabel(tr(lab)))
+            r2.addWidget(w)
+        r2.addWidget(self.custom)
+        r2.addWidget(QLabel(tr("Data type detection:")))
+        r2.addWidget(self.types)
+        r2.addWidget(self.header)
+        r2.addWidget(self.dec)
+        r2.addStretch(1)
+        self.v.addLayout(r2)
+        self.csv_widgets = [self.enc, self.sep, self.custom, self.header, self.dec, self.types]
         split = QSplitter(Qt.Vertical)
         self.files = QListWidget()
         split.addWidget(self.files)
@@ -759,9 +814,19 @@ class FolderDialog(_Base):
         split.setSizes([150, 420])
         self.v.addWidget(split, 1)
         self.finish()
-        for w in (self.kind.currentIndexChanged, self.rec.toggled, self.add_name.toggled):
+        for w in (self.kind.currentIndexChanged, self.rec.toggled, self.add_name.toggled, self.enc.currentIndexChanged,
+                  self.sep.currentIndexChanged, self.types.currentIndexChanged, self.header.toggled, self.dec.toggled,
+                  self.custom.textChanged):
             w.connect(self.refresh)
         self.refresh()
+
+    def options(self) -> LoadOptions:
+        sep = CsvImportDialog.SEPS[self.sep.currentIndex()][1]
+        if sep == "custom":
+            sep = self.custom.text() or None
+        return LoadOptions(separator=sep, has_header=self.header.isChecked(), all_text=self.types.currentIndex() == 1,
+                           encoding=CsvImportDialog.ENCODINGS[self.enc.currentIndex()][1],
+                           decimal_comma=self.dec.isChecked())
 
     def ftype(self):
         return ["csv", "parquet", "excel", "json"][self.kind.currentIndex()]
@@ -773,6 +838,11 @@ class FolderDialog(_Base):
 
     def refresh(self, *_):
         folder, kind, rec, add = self.folder, self.ftype(), self.rec.isChecked(), self.add_name.isChecked()
+        self.custom.setVisible(CsvImportDialog.SEPS[self.sep.currentIndex()][1] == "custom")
+        for w in self.csv_widgets:
+            if w is not self.custom:
+                w.setEnabled(kind == "csv")
+        opts = self.options()
         self._files = None
         self.files.clear()
         fill_preview(self.table, None)
@@ -781,11 +851,13 @@ class FolderDialog(_Base):
         def work():
             files = folder_files(folder, kind, rec)
             sizes = [os.path.getsize(f) for f in files]
-            df = combine_folder(files[:20], kind, None, add, n_rows=PREVIEW_ROWS) if files else None
-            return files, sizes, df
+            ropts = resolve_folder_opts(files, opts) if kind == "csv" else opts
+            df = combine_folder(files, kind, ropts, add, n_rows=PREVIEW_ROWS) if files else None
+            return files, sizes, df, ropts
 
         def shown(res):
-            files, sizes, df = res
+            files, sizes, df, ropts = res
+            self._ropts = ropts
             self._files, self._files_key = files, (kind, rec)
             for f, sz in zip(files, sizes):
                 self.files.addItem(f"{os.path.relpath(f, folder)}    ({sz / 1e6:,.1f} MB)")
@@ -794,8 +866,10 @@ class FolderDialog(_Base):
                 self.status.setText(tr("No files of this type in the folder."))
                 return
             fill_preview(self.table, df)
+            sp = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe", " ": "space"}.get(ropts.separator,
+                                                                                            ropts.separator)
             self.status.setText(tr(f"{len(files):,} files · {sum(sizes) / 1e6:,.1f} MB in total. "
-                                   f"Preview of the first rows."))
+                                   f"Preview of the first rows." + (f" Delimiter: {sp}." if kind == "csv" and sp else "")))
 
         def failed(e):
             # the files are still listed so the user can load them even if the preview fails
@@ -811,8 +885,10 @@ class FolderDialog(_Base):
         self.run_preview(work, shown, failed)
 
     def spec(self):
+        o = getattr(self, "_ropts", None) or self.options()
         return {"kind": "folder", "folder": self.folder, "ftype": self.ftype(), "recursive": self.rec.isChecked(),
-                "add_name": self.add_name.isChecked()}
+                "add_name": self.add_name.isChecked(),
+                "opts": {k: getattr(o, k) for k in vars(LoadOptions())}}
 
 
 class OdbcDialog(QDialog):
@@ -1019,7 +1095,8 @@ class GetData:
                     m.add_doc(doc)
                     self._remember(spec)
                 m.run_task(f"Combining {len(files):,} files (large-file mode)…",
-                           lambda: combine_folder_large(files, spec["ftype"], spec["add_name"]), opened)
+                           lambda: combine_folder_large(files, spec["ftype"], spec["add_name"],
+                                                LoadOptions(**spec.get("opts", {}))), opened)
                 return
             m.run_task(f"Combining {len(files):,} files…", lambda: load(spec),
                        lambda fr: self._add_frames(fr, spec))

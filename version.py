@@ -1,7 +1,7 @@
 """Program identity. Change the name, URLs and version here only."""
 APP_NAME = "Gigarow"
 APP_ID = "Gigarow"            # folder name for settings/logs; keep stable after release
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 PUBLISHER = "Gigarow contributors"
 WEBSITE = "https://github.com/StrelokL94/Gigarow"          # set to the GitHub page of the project
 # JSON like {"version": "1.0.1", "url": "https://…/releases", "notes": "..."}; "" disables the check
