@@ -143,15 +143,35 @@ def detect_encoding(raw: bytes) -> str:
 
 
 def sniff_delimiter(text: str) -> str:
-    lines = [ln for ln in text.splitlines()[:60] if ln.strip()]
+    """Pick the delimiter that splits the sample into the same number of fields on (almost) every line.
+    Commas inside text or decimal commas no longer fool the guess on semicolon files."""
+    from collections import Counter
+    lines = [ln for ln in text.splitlines()[:200] if ln.strip()]
     if len(lines) > 2:
-        lines = lines[:-1]
-    sample = "\n".join(lines)
+        lines = lines[:-1]                       # the last line may be cut in the middle
+    if not lines:
+        return ","
+    best, best_key = None, None
+    for d in ",;\t|":
+        if d not in lines[0]:
+            continue
+        try:
+            counts = [len(r) for r in csv.reader(lines, delimiter=d)]
+        except csv.Error:
+            continue
+        mode, freq = Counter(counts).most_common(1)[0]
+        if mode < 2:
+            continue
+        head_ok = counts[0] == mode
+        key = (round(freq / len(counts), 2), head_ok, mode)
+        if best_key is None or key > best_key:
+            best, best_key = d, key
+    if best is not None:
+        return best
     try:
-        return csv.Sniffer().sniff(sample, delimiters=",;\t|").delimiter
+        return csv.Sniffer().sniff("\n".join(lines), delimiters=",;\t|").delimiter
     except csv.Error:
-        first = lines[0] if lines else ""
-        return max(",;\t|", key=first.count) if first else ","
+        return max(",;\t|", key=lines[0].count) if any(c in lines[0] for c in ",;\t|") else ","
 
 
 def peek_columns(path):

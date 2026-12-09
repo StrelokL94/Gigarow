@@ -131,9 +131,49 @@ def resolve_folder_opts(files, opts=None):
                                encoding=opts.encoding or (encs.most_common(1)[0][0] if encs else None))
 
 
+def file_header(path, kind, opts=None):
+    """Column names of one file, read cheaply (first line only)."""
+    import csv
+    from engine import _sample, detect_encoding
+    opts = opts or LoadOptions()
+    if kind == "parquet":
+        return list(pl.read_parquet_schema(path))
+    if kind != "csv":
+        return list(_read_one(path, kind, opts, 1).columns)
+    raw = _sample(path, 1 << 16)
+    enc = opts.encoding or detect_encoding(raw)
+    text = raw.decode("utf-8" if "utf8" in enc else enc, errors="replace").lstrip("\ufeff")
+    line = text.split("\n", 1)[0].rstrip("\r")
+    if not opts.has_header:
+        n = len(next(csv.reader([line], delimiter=opts.separator or ",")))
+        return [f"column_{i + 1}" for i in range(n)]
+    return next(csv.reader([line], delimiter=opts.separator or ","))
+
+
+def scan_layouts(files, kind="csv", opts=None):
+    """Group files by their column layout: {tuple(columns): [files]} (first-seen order)."""
+    from concurrent.futures import ThreadPoolExecutor
+    opts = resolve_folder_opts(files, opts) if kind == "csv" else opts
+
+    def one(f):
+        try:
+            return tuple(file_header(f, kind, opts))
+        except Exception:  # noqa: BLE001
+            return None
+    with ThreadPoolExecutor(8) as ex:
+        heads = list(ex.map(one, files))
+    out: dict = {}
+    for f, h in zip(files, heads):
+        if h is not None:
+            out.setdefault(h, []).append(f)
+    return out
+
+
 def _read_one(path, kind, opts, n_rows=None):
     if kind == "csv":
-        return read_table(path, opts, n_rows=n_rows)[0]
+        df = read_table(path, opts, n_rows=n_rows)[0]
+        blank = [c for c in df.columns if not c.strip()]     # trailing delimiter -> unnamed empty column
+        return df.drop(blank) if blank else df
     if kind == "parquet":
         return pl.read_parquet(path, n_rows=n_rows)
     if kind == "excel":
@@ -142,13 +182,21 @@ def _read_one(path, kind, opts, n_rows=None):
     return df.head(n_rows) if n_rows else df
 
 
-def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None) -> pl.DataFrame:
-    """Stack files that have the same (or similar) columns; columns missing in a file are left empty."""
+def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None, by_position=False,
+                   rows_per_file=None) -> pl.DataFrame:
+    """Stack files that have the same (or similar) columns; columns missing in a file are left empty.
+    by_position: columns are matched by position and named like the first file (headers may differ)."""
     frames = []
+    template = None
     if kind == "csv":
         opts = resolve_folder_opts(files, opts)
     for f in files:
-        df = _read_one(f, kind, opts, n_rows)
+        df = _read_one(f, kind, opts, rows_per_file or n_rows)
+        if by_position:
+            if template is None:
+                template = list(df.columns)
+            k = min(len(template), df.width)
+            df = df.rename(dict(zip(df.columns[:k], template[:k]))) if df.columns[:k] != template[:k] else df
         if add_name:
             df = df.with_columns(pl.lit(os.path.basename(f)).alias("Source.Name"))
             df = df.select(["Source.Name"] + [c for c in df.columns if c != "Source.Name"])
@@ -164,20 +212,31 @@ def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None) -> 
     return out.head(n_rows) if n_rows else out
 
 
-def combine_folder_large(files, kind="csv", add_name=True, opts=None):
+def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_position=False):
     """Folders too big for memory: every file is converted on disk, then streamed into one Parquet file
     and opened in large-file mode."""
     from largefile import DiskDocument, _new_path, convert_to_cache
     from engine import RID
     scans = []
+    template = None
     if kind == "csv":
         opts = resolve_folder_opts(files, opts)
     for f in files:
         if kind in ("csv", "parquet"):
             cache, _info = convert_to_cache(f, opts if kind == "csv" else None)
             lf = pl.scan_parquet(cache).drop(RID)
+            blank = [c for c in lf.collect_schema().names() if not c.strip()]
+            if blank:
+                lf = lf.drop(blank)
         else:
             lf = _read_one(f, kind, None).lazy()
+        if by_position:
+            names = lf.collect_schema().names()
+            if template is None:
+                template = list(names)
+            k = min(len(template), len(names))
+            if names[:k] != template[:k]:
+                lf = lf.rename(dict(zip(names[:k], template[:k])))
         if add_name:
             lf = lf.with_columns(pl.lit(os.path.basename(f)).alias("Source.Name"))
         scans.append(lf)
@@ -427,7 +486,7 @@ def load(spec: dict, password: str | None = None):
         files = folder_files(spec["folder"], spec.get("ftype", "csv"), spec.get("recursive", False))
         return [(os.path.basename(spec["folder"].rstrip("\\/")) + " (folder)",
                  combine_folder(files, spec.get("ftype", "csv"), LoadOptions(**spec.get("opts", {})),
-                                spec.get("add_name", True)))]
+                                spec.get("add_name", True), by_position=spec.get("by_position", False)))]
     if k == "sqlite":
         return [(spec["title"], read_sqlite(spec["path"], spec["query"]))]
     if k == "odbc":
@@ -773,10 +832,13 @@ class FolderDialog(_Base):
         self.rec = QCheckBox(tr("Include subfolders"))
         self.add_name = QCheckBox(tr("Add a column with the file name"))
         self.add_name.setChecked(True)
+        self.match = QComboBox()
+        self.match.addItems([tr("Match columns by name"), tr("Match columns by position")])
         row.addWidget(QLabel(tr("Files:")))
         row.addWidget(self.kind)
         row.addWidget(self.rec)
         row.addWidget(self.add_name)
+        row.addWidget(self.match)
         row.addStretch(1)
         self.v.addLayout(row)
         r2 = QHBoxLayout()
@@ -816,7 +878,7 @@ class FolderDialog(_Base):
         self.finish()
         for w in (self.kind.currentIndexChanged, self.rec.toggled, self.add_name.toggled, self.enc.currentIndexChanged,
                   self.sep.currentIndexChanged, self.types.currentIndexChanged, self.header.toggled, self.dec.toggled,
-                  self.custom.textChanged):
+                  self.custom.textChanged, self.match.currentIndexChanged):
             w.connect(self.refresh)
         self.refresh()
 
@@ -843,6 +905,8 @@ class FolderDialog(_Base):
             if w is not self.custom:
                 w.setEnabled(kind == "csv")
         opts = self.options()
+        bypos = self.match.currentIndex() == 1
+        self.match.setEnabled(kind == "csv")
         self._files = None
         self.files.clear()
         fill_preview(self.table, None)
@@ -852,12 +916,22 @@ class FolderDialog(_Base):
             files = folder_files(folder, kind, rec)
             sizes = [os.path.getsize(f) for f in files]
             ropts = resolve_folder_opts(files, opts) if kind == "csv" else opts
-            df = combine_folder(files, kind, ropts, add, n_rows=PREVIEW_ROWS) if files else None
-            return files, sizes, df, ropts
+            if not files:
+                return files, sizes, None, ropts, {}
+            lay = scan_layouts(files, kind, ropts) if kind in ("csv", "parquet") else {}
+            # preview: the first files plus one file of every different column layout
+            rep = list(files[:3])
+            for fl in list(lay.values())[:20]:
+                if fl[0] not in rep:
+                    rep.append(fl[0])
+            rep.sort(key=files.index)
+            df = combine_folder(rep, kind, ropts, add, by_position=bypos, rows_per_file=30)
+            return files, sizes, df.head(PREVIEW_ROWS * 3), ropts, lay
 
         def shown(res):
-            files, sizes, df, ropts = res
+            files, sizes, df, ropts, lay = res
             self._ropts = ropts
+            self._lay = lay
             self._files, self._files_key = files, (kind, rec)
             for f, sz in zip(files, sizes):
                 self.files.addItem(f"{os.path.relpath(f, folder)}    ({sz / 1e6:,.1f} MB)")
@@ -868,8 +942,14 @@ class FolderDialog(_Base):
             fill_preview(self.table, df)
             sp = {",": "comma", ";": "semicolon", "\t": "tab", "|": "pipe", " ": "space"}.get(ropts.separator,
                                                                                             ropts.separator)
-            self.status.setText(tr(f"{len(files):,} files · {sum(sizes) / 1e6:,.1f} MB in total. "
-                                   f"Preview of the first rows." + (f" Delimiter: {sp}." if kind == "csv" and sp else "")))
+            msg = (f"{len(files):,} files · {sum(sizes) / 1e6:,.1f} MB in total. {df.width} columns. "
+                   f"Preview of the first rows." + (f" Delimiter: {sp}." if kind == "csv" and sp else ""))
+            if len(lay) > 1:
+                big = max(lay.values(), key=len)
+                msg += (f"  ⚠ The files have {len(lay)} different column layouts ({len(files) - len(big):,} files differ"
+                        f" from the most common one). By name, columns that are not in every file are added and left "
+                        f"empty; use \u201cMatch columns by position\u201d if only the header names differ.")
+            self.status.setText(tr(msg))
 
         def failed(e):
             # the files are still listed so the user can load them even if the preview fails
@@ -887,7 +967,7 @@ class FolderDialog(_Base):
     def spec(self):
         o = getattr(self, "_ropts", None) or self.options()
         return {"kind": "folder", "folder": self.folder, "ftype": self.ftype(), "recursive": self.rec.isChecked(),
-                "add_name": self.add_name.isChecked(),
+                "add_name": self.add_name.isChecked(), "by_position": self.match.currentIndex() == 1,
                 "opts": {k: getattr(o, k) for k in vars(LoadOptions())}}
 
 
@@ -1096,7 +1176,7 @@ class GetData:
                     self._remember(spec)
                 m.run_task(f"Combining {len(files):,} files (large-file mode)…",
                            lambda: combine_folder_large(files, spec["ftype"], spec["add_name"],
-                                                LoadOptions(**spec.get("opts", {}))), opened)
+                                                LoadOptions(**spec.get("opts", {})), spec.get("by_position", False)), opened)
                 return
             m.run_task(f"Combining {len(files):,} files…", lambda: load(spec),
                        lambda fr: self._add_frames(fr, spec))
