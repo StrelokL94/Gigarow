@@ -64,6 +64,7 @@ def test_gui_buttons_shortcuts_and_paint(win, qapp):
 
 
 def test_excel_export_keeps_formatting(tmp_path):
+    pytest.importorskip("openpyxl")
     from openpyxl import load_workbook
     d = doc()
     cellstyle.apply(d, (1, 0, 1, 0), "cells", {"bold": True, "bg": "#ffff00"})
