@@ -222,6 +222,53 @@ def clear_block(doc, block):
     return doc.batch(run)
 
 
+def can_grow(doc) -> bool:
+    """Rows and columns can only be added at the end of an unfiltered, unsorted sheet."""
+    return not (getattr(doc, "filter_text", "") or getattr(doc, "sort_spec", None))
+
+
+def ensure_size(doc, rows: int, cols: int):
+    """Like Excel, pasting past the end of the sheet makes it bigger: add the missing rows and columns."""
+    if not can_grow(doc):
+        return
+    from formula import col_letter
+    if rows > doc.n_rows:
+        doc.insert_rows(doc.n_rows, rows - doc.n_rows)
+    while cols > doc.n_cols:
+        k = doc.n_cols
+        name = col_letter(k)
+        while name in doc.columns:
+            k += 1
+            name = col_letter(k) if k < 16384 else f"Column{k + 1}"
+        doc.add_column(name)
+
+
+def paste_plain(doc, rows, top, left):
+    """Paste plain text rows (no formulas) at view position (top, left); the sheet grows if needed.
+    One undo step. Returns the pasted block."""
+    h0 = len(rows)
+    w0 = max((len(r) for r in rows), default=0)
+    if not h0 or not w0:
+        return None
+    ensure_size(doc, top + h0, left + w0)
+    cols = doc.columns
+    h = min(h0, doc.n_rows - top)
+    w = min(w0, len(cols) - left)
+    if h <= 0 or w <= 0:
+        return None
+    t_rids = doc.rids_range(top, top + h - 1)
+
+    def run(d):
+        for j in range(w):
+            col = cols[left + j]
+            vals = [(r[j] if j < len(r) else "") for r in rows[:h]]
+            d._release(col, t_rids)
+            d._scatter_values(col, t_rids, _typed(d, col, vals))
+        return h * w
+    doc.batch(run)
+    return (top, left, top + h - 1, left + w - 1)
+
+
 def paste_cells(doc, cells, top, left):
     """Paste a copied block at view position (top, left), like Excel: formulas keep their relative
     references (shifted by the distance moved), values are written as typed.

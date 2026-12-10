@@ -832,6 +832,21 @@ class _UpdateJob(QRunnable):
 
 
 # =========================================================================== main window
+def _parse_clipboard(text: str) -> list[list[str]]:
+    """Text copied from Excel/other sheets: tab-separated, cells with line breaks, tabs or quotes are wrapped in
+    double quotes ("" = a quote)."""
+    text = text.rstrip("\r\n")
+    if '"' not in text:
+        return [ln.split("\t") for ln in text.replace("\r\n", "\n").split("\n")]
+    import csv
+    import io
+    csv.field_size_limit(1 << 30)
+    try:
+        return [r if r else [""] for r in csv.reader(io.StringIO(text, newline=""), delimiter="\t", quotechar='"')]
+    except csv.Error:
+        return [ln.split("\t") for ln in text.replace("\r\n", "\n").split("\n")]
+
+
 class FormulaBar(QLineEdit):
     """Excel-style formula bar. Esc cancels, Enter commits, Ctrl+Enter fills the selection."""
 
@@ -958,6 +973,9 @@ class MainWindow(QMainWindow):
         self.tabs.setTabsClosable(True)
         self.tabs.setMovable(True)
         self.tabs.tabCloseRequested.connect(self.close_tab)
+        self.tabs.tabBar().tabBarDoubleClicked.connect(self.rename_sheet)
+        self.tabs.tabBar().setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabs.tabBar().customContextMenuRequested.connect(self.tab_menu)
         self.tabs.currentChanged.connect(lambda *_: (self.update_status(), self.on_current_changed(),
                                                      self.on_selection_changed()))
         self.add_sheet_btn = QToolButton()
@@ -1152,6 +1170,9 @@ class MainWindow(QMainWindow):
         A("fill_blanks_down", "Fill empty cells from above", self.fill_blanks_down, icon="arrow-down-to-line")
         A("fill_blanks_with", "Fill empty cells with…", self.fill_blanks_with, icon="text-cursor-input")
         A("remove_empty", "Remove empty rows", self.remove_empty_rows, icon="list-x")
+        A("first_row_headers", "Use first row as column names", self.first_row_as_headers, icon="table-properties",
+          tip="After pasting data with its headers into a new sheet: the first row becomes the column names "
+              "and columns of numbers or dates get the right type")
         A("split_col", "Split column…", self.split_column, icon="split")
         A("merge_cols", "Merge columns…", self.merge_columns, icon="combine")
         A("fix_spelling", "Fix similar spellings…", self.fix_spellings, icon="spell-check")
@@ -1223,7 +1244,7 @@ class MainWindow(QMainWindow):
             self.cf_menu.addAction(a[k])
         self.clean_menu = QMenu(tr("Clean"), self)
         for k in ("save_project", "pdf", "clean_trim", "clean_clean", None, "clean_upper", "clean_lower", "clean_proper", None,
-                  "fill_blanks_down", "fill_blanks_with", "remove_empty", None, "split_col", "merge_cols", "fix_spelling"):
+                  "fill_blanks_down", "fill_blanks_with", "remove_empty", "first_row_headers", None, "split_col", "merge_cols", "fix_spelling"):
             self.clean_menu.addSeparator() if k is None else self.clean_menu.addAction(a[k])
         self.dup_menu = QMenu(tr("Duplicates"), self)
         for k in ("dup_highlight", "dup_show", "remove_dups"):
@@ -1485,6 +1506,31 @@ class MainWindow(QMainWindow):
             msg = "\n".join(f"• {k}: {v}" for k, v in list(sheet.doc.formula_errors.items())[:5])
             self.statusBar().showMessage("Formula problem – " + msg.replace("\n", "  "), 15000)
 
+    def rename_sheet(self, i=None):
+        """Double-click a tab (or right-click ▸ Rename sheet) to give the sheet a name; formulas can then
+        refer to it, e.g. Prices![Price]."""
+        if not isinstance(i, int) or i < 0:
+            i = self.tabs.currentIndex()
+        sh = self.tabs.widget(i) if 0 <= i < self.tabs.count() else None
+        if sh is None:
+            return
+        name, ok = QInputDialog.getText(self, tr("Rename sheet"), tr("Sheet name:"), text=sh.doc.title)
+        name = (name or "").strip()
+        if ok and name:
+            sh.doc.title = name
+            self.update_tab_title(sh)
+            if self.sheet() is sh:
+                self.update_status()
+
+    def tab_menu(self, pos):
+        i = self.tabs.tabBar().tabAt(pos)
+        if i < 0:
+            return
+        m = QMenu(self)
+        m.addAction(tr("Rename sheet…"), lambda: self.rename_sheet(i))
+        m.addAction(tr("Close"), lambda: self.close_tab(i))
+        m.exec(self.tabs.tabBar().mapToGlobal(pos))
+
     def update_tab_title(self, sheet):
         i = self.tabs.indexOf(sheet)
         if i >= 0:
@@ -1512,7 +1558,7 @@ class MainWindow(QMainWindow):
                     "fmt_percent", "fmt_sci", "dec_more", "dec_less", "cf_manage", "cf_clear_sel",
                     "cf_clear_all", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
-                    "fill_blanks_with", "remove_empty", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
+                    "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
                     "dup_show", "compare", "sql", "pivot")
 
     def _update_enabled(self):
@@ -1768,12 +1814,12 @@ class MainWindow(QMainWindow):
     def _big(self, s, cells):
         return s.doc.large or cells > 200_000
 
-    def _fill_task(self, label, s, fn, select=None):
+    def _fill_task(self, label, s, fn, select=None, force_task=False):
         def done(_res):
             self.after_change(s)
             if select is not None:
                 s.grid.select_block(select)
-        if self._big(s, (select[2] - select[0] + 1) * (select[3] - select[1] + 1) if select else 0):
+        if force_task or self._big(s, (select[2] - select[0] + 1) * (select[3] - select[1] + 1) if select else 0):
             self.run_task(label, fn, done)
         else:
             try:
@@ -1871,23 +1917,45 @@ class MainWindow(QMainWindow):
             out.append(line)
         return out
 
+    @staticmethod
+    def _tsv_cell(v: str) -> str:
+        """A cell for the clipboard the way Excel writes it: cells with tabs, line breaks or quotes are quoted."""
+        if v and ("\t" in v or "\n" in v or "\r" in v or '"' in v):
+            return '"' + v.replace('"', '""') + '"'
+        return v
+
     def copy(self, cut=False):
         s = self.sheet()
         if not s or not s.doc.n_rows:
             return
         blk = s.block()
         h, w = blk[2] - blk[0] + 1, blk[3] - blk[1] + 1
-        if h * w > 2_000_000:
-            return self.error(f"The selection has {h * w:,} cells – too many for the clipboard (maximum 2,000,000).\n"
+        if h * w > 40_000_000:
+            return self.error(f"The selection has {h * w:,} cells – too many for the clipboard (maximum 40,000,000).\n"
                               "Use File ▸ Save as or Export filtered rows to copy large amounts of data.")
-        cells = self._block_cells(s, blk, with_formulas=h * w <= 300_000)
-        text = "\n".join("\t".join(v for v, *_ in line) for line in cells)
-        QApplication.clipboard().setText(text)
-        self._clip = {"text": text, "cells": cells, "sheet": s, "block": blk, "cut": cut}
-        s.grid.copy_block = blk
-        s.grid.viewport().update()
-        self.statusBar().showMessage(tr("Cut" if cut else "Copied") + f" {h:,} × {w} " + tr("cells") +
-                                     tr(" – select a cell and press Ctrl+V"), 5000)
+        q = self._tsv_cell
+
+        def finish(text, cells):
+            QApplication.clipboard().setText(text)
+            self._clip = {"text": text, "cells": cells, "sheet": s, "block": blk, "cut": cut}
+            s.grid.copy_block = blk
+            s.grid.viewport().update()
+            self.statusBar().showMessage(tr("Cut" if cut else "Copied") + f" {h:,} × {w} " + tr("cells") +
+                                         tr(" – select a cell and press Ctrl+V"), 5000)
+        if h * w <= 300_000:
+            cells = self._block_cells(s, blk, with_formulas=True)
+            finish("\n".join("\t".join(q(v) for v, *_ in line) for line in cells), cells)
+            return
+        r0, c0, r1, c1 = blk
+        doc = s.doc
+
+        def build():
+            parts = []
+            for a in range(r0, r1 + 1, 50_000):
+                rows, _rids, _ = doc.get_block(a, min(50_000, r1 - a + 1))
+                parts.append("\n".join("\t".join(q(v) for v in row[c0:c1 + 1]) for row in rows))
+            return "\n".join(parts)
+        self.run_task(f"Copying {h * w:,} cells…", build, lambda text: finish(text, None))
 
     def cut(self):
         self.copy(cut=True)
@@ -1903,33 +1971,69 @@ class MainWindow(QMainWindow):
         if not text:
             return
         clip = self._clip if self._clip and self._clip["text"] == text else None
-        if clip:
-            cells = [[(v, None if values_only else f, rid, c) for v, f, rid, c in line] for line in clip["cells"]]
-        else:
-            lines = text.rstrip("\r\n").replace("\r\n", "\n").split("\n")
-            cells = [[(v, v if v.startswith("=") and len(v) > 1 and not values_only else None, None, None)
-                      for v in ln.split("\t")] for ln in lines]
         top, left = cur
         r0, c0, r1, c1 = s.block()
-        h, w = len(cells), max(len(r) for r in cells)
+        rows = None
+        if clip and clip["cells"] is not None:
+            cells = [[(v, None if values_only else f, rid, c) for v, f, rid, c in line] for line in clip["cells"]]
+        else:
+            rows = _parse_clipboard(text)
+            has_formula = (not values_only and "=" in text
+                           and any(v.startswith("=") and len(v) > 1 for ln in rows for v in ln))
+            if has_formula:
+                cells = [[(v, v if v.startswith("=") and len(v) > 1 else None, None, None) for v in ln] for ln in rows]
+            else:
+                cells = None
+        h = len(cells) if cells is not None else len(rows)
+        w = max(len(r) for r in (cells if cells is not None else rows))
         # Excel: a single copied cell pasted on a selection fills the whole selection
         if h == 1 and w == 1 and (r1 > r0 or c1 > c0) and s.grid.mode == "cells":
+            if cells is None:
+                cells = [[(rows[0][0], None, None, None)]]
             v, f, rid, c = cells[0][0]
             cells = [[(v, f, rid, c) for _ in range(c1 - c0 + 1)] for _ in range(r1 - r0 + 1)]
-            if f and rid is not None:
-                cells = [[(v, f, rid, c) for _ in range(c1 - c0 + 1)] for _ in range(r1 - r0 + 1)]
             top, left = r0, c0
-        has_formula = any(f for line in cells for _, f, _, _ in line)
-        if not has_formula and len(cells) * w <= 5000:
-            cols = s.doc.columns
-            items = [(top + i, cols[left + j], v) for i, line in enumerate(cells) for j, (v, *_r) in enumerate(line)
-                     if top + i < s.doc.n_rows and left + j < len(cols)]
-            self.edit_cells(s, items)
-            pasted = (top, left, min(top + len(cells), s.doc.n_rows) - 1, min(left + w, len(cols)) - 1)
-            s.grid.select_block(pasted)
+            h, w = len(cells), c1 - c0 + 1
+        doc = s.doc
+        grow = fill.can_grow(doc)
+        end_r = (top + h - 1) if grow else min(top + h, doc.n_rows) - 1
+        end_c = (left + w - 1) if grow else min(left + w, doc.n_cols) - 1
+        if not grow and (top + h > doc.n_rows or left + w > doc.n_cols):
+            self.statusBar().showMessage(tr("Clear the filter or sorting to paste past the end of the sheet; "
+                                            "the part outside was not pasted."), 8000)
+        if cells is None:                      # plain values (the common case: copied from Excel)
+            if h * w <= 5000:
+                try:
+                    fill.ensure_size(doc, top + h, left + w)
+                except Exception as e:  # noqa: BLE001
+                    return self.error(str(e).split("\n\nThis error occurred")[0])
+                cols = doc.columns
+                items = [(top + i, cols[left + j], v) for i, line in enumerate(rows) for j, v in enumerate(line)
+                         if top + i < doc.n_rows and left + j < len(cols)]
+                self.edit_cells(s, items)
+                s.grid.select_block((top, left, min(top + h, doc.n_rows) - 1, min(left + w, len(cols)) - 1))
+            else:
+                self._fill_task("Pasting…", s, lambda: fill.paste_plain(doc, rows, top, left),
+                                (top, left, end_r, end_c), force_task=h * w > 200_000)
         else:
-            end = (min(top + len(cells), s.doc.n_rows) - 1, min(left + w, s.doc.n_cols) - 1)
-            self._fill_task("Pasting…", s, lambda: fill.paste_cells(s.doc, cells, top, left), (top, left) + end)
+            has_formula = any(f for line in cells for _, f, _, _ in line)
+            small = not has_formula and len(cells) * w <= 5000
+            def job():
+                fill.ensure_size(doc, top + h, left + w)
+                return fill.paste_cells(doc, cells, top, left)
+            if small:
+                try:
+                    fill.ensure_size(doc, top + h, left + w)
+                except Exception as e:  # noqa: BLE001
+                    return self.error(str(e).split("\n\nThis error occurred")[0])
+                cols = doc.columns
+                items = [(top + i, cols[left + j], v) for i, line in enumerate(cells) for j, (v, *_r) in enumerate(line)
+                         if top + i < doc.n_rows and left + j < len(cols)]
+                self.edit_cells(s, items)
+                s.grid.select_block((top, left, min(top + len(cells), doc.n_rows) - 1,
+                                     min(left + w, len(cols)) - 1))
+            else:
+                self._fill_task("Pasting…", s, job, (top, left, end_r, end_c), force_task=len(cells) * w > 200_000)
         if clip and clip["cut"] and clip["sheet"] is s:
             src = clip["block"]
             if src != (top, left, top + h - 1, left + w - 1):
@@ -2103,6 +2207,11 @@ class MainWindow(QMainWindow):
         val, ok = QInputDialog.getText(self, tr("Fill empty cells"), tr("Value for the empty cells of") + " " + ", ".join(cols) + ":")
         if ok:
             self._doc_task("Filling empty cells…", lambda: s.doc.fill_blanks(cols, val))
+
+    def first_row_as_headers(self):
+        s = self.sheet()
+        if s:
+            self._doc_task("Setting the column names…", s.doc.first_row_as_headers)
 
     def remove_empty_rows(self):
         s = self.sheet()
@@ -3028,7 +3137,9 @@ class MainWindow(QMainWindow):
         if not s:
             return
         cur = s.current_abs()
-        pos = cur[0] if cur else s.doc.n_rows
+        r0, _c0, r1, _c1 = s.block()
+        pos = r0 if cur else s.doc.n_rows
+        count = max(1, r1 - r0 + 1) if cur else 1            # like Excel: as many rows as are selected
 
         def then(at):
             if s.doc.view_idx is None:
@@ -3037,7 +3148,8 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage("Row added at the end (large-file mode).", 6000)
             else:
                 self.statusBar().showMessage("Row added at the end (sorting/filter is active).", 6000)
-        self._doc_task("Inserting row…", lambda: s.doc.insert_rows(pos), then)
+        self._doc_task("Inserting row…" if count == 1 else f"Inserting {count:,} rows…",
+                       lambda: s.doc.insert_rows(pos, count), then)
 
     def delete_rows(self):
         s = self.sheet()

@@ -265,6 +265,15 @@ def _coerce(vals, dtype):
                 return cleaned.cast(target, strict=True), target
             except Exception:
                 pass
+        # 1.234,56  1,234.56  12%  5,50 €  as people write them
+        from formula import text_to_number
+        loc = ser.to_frame("v").select(text_to_number(pl.col("v")).alias("v")).to_series()
+        if loc.null_count() == ser.null_count():
+            for target in (dtype, pl.Float64):
+                try:
+                    return loc.cast(target, strict=True), target
+                except Exception:
+                    pass
         return ser, pl.String
     if dtype == pl.Boolean:
         out = []
@@ -286,6 +295,8 @@ def _coerce(vals, dtype):
 
 _INT_RE = re.compile(r"^-?(0|[1-9]\d{0,17})$")
 _FLOAT_RE = re.compile(r"^-?(\d+[.,]\d+|\d+[.,]?\d*[eE][-+]?\d+|[.,]\d+)$")
+# thousands separators: 1.234,56  1.234.567  1,234,567.89
+_THOUSANDS_RE = re.compile(r"^-?\d{1,3}((\.\d{3})+,\d+|(\.\d{3}){2,}|(,\d{3})+\.\d+|(,\d{3}){2,})$")
 
 
 def infer_typed(vals):
@@ -296,7 +307,7 @@ def infer_typed(vals):
         return None
     if all(_INT_RE.match(s) for s in strs):
         return pl.Int64
-    if all(_INT_RE.match(s) or _FLOAT_RE.match(s) for s in strs):
+    if all(_INT_RE.match(s) or _FLOAT_RE.match(s) or _THOUSANDS_RE.match(s) for s in strs):
         return pl.Float64
     return None
 
@@ -417,7 +428,18 @@ class Document:
     def blank(cls, rows=1000, cols=26):
         from formula import col_letter
         df = pl.DataFrame({col_letter(i): pl.Series([None] * rows, dtype=pl.String) for i in range(cols)})
-        return cls(df, title="New sheet")
+        doc = cls(df, title="New sheet")
+        doc.growable = True          # keeps adding empty rows as you work down the sheet (like Excel)
+        return doc
+
+    def grow(self, count=1000):
+        """A new sheet gets more empty rows when the cursor nears the end. No undo step."""
+        if self.view_idx is not None or not getattr(self, "growable", False):
+            return False
+        empty = pl.DataFrame({c: pl.Series(c, [None] * count, dtype=t) for c, t in self.schema.items()})
+        b = self.base.drop(RID)
+        self.base = pl.concat([b, empty], how="vertical").with_row_index(RID)
+        return True
 
     # ---- basic info
     @property
@@ -491,7 +513,11 @@ class Document:
 
     def _remember(self, st):
         self.undo_stack.append(st)
-        del self.undo_stack[:-MAX_UNDO]
+        try:      # small sheets keep more undo steps (each step only holds what changed)
+            limit = 100 if self.base.estimated_size() < 300_000_000 else MAX_UNDO
+        except Exception:  # noqa: BLE001
+            limit = MAX_UNDO
+        del self.undo_stack[:-limit]
         self.redo_stack.clear()
         self.dirty = True
         self._bump()
@@ -1325,6 +1351,51 @@ class Document:
         return self._mutate(fn)
 
     @recorded
+    def first_row_as_headers(self):
+        """The first row becomes the column names (a new sheet where Excel data was pasted with its headers);
+        text columns that hold numbers or dates are turned into numbers / dates."""
+        def fn():
+            self.commit()
+            if self.base.height < 2:
+                raise FormulaError("There is no data below the first row.")
+            if self.formulas or self.regions:
+                raise FormulaError("This sheet has formulas. Convert them to values first (Formulas ▸ Convert to values).")
+            row = self.base.row(0)[1:]
+            names, used = [], set()
+            for col, v in zip(self.columns, row):
+                nm = str(v).strip() if v not in (None, "") else col
+                nm, k = (nm or col), 2
+                base = nm
+                while nm in used:
+                    nm = f"{base} {k}"
+                    k += 1
+                used.add(nm)
+                names.append(nm)
+            body = self.base.slice(1).drop(RID)
+            body.columns = names
+            out = []
+            for nm in names:
+                s = body.get_column(nm)
+                if s.dtype == pl.String and s.null_count() < s.len():
+                    vals = [v for v in s.head(2000).to_list() if v not in (None, "")]
+                    kind = infer_typed(vals)
+                    if kind is not None:
+                        s = _coerce(s.to_list(), kind)[0].alias(nm)
+                    elif vals:
+                        d = body.select(cast_expr(nm, "Date", pl.String).alias(nm)).get_column(nm)
+                        if d.null_count() == s.null_count():
+                            s = d
+                out.append(s)
+            if getattr(self, "growable", False):      # a new sheet: leave out its unused columns and rows
+                used = [s for s in out if s.null_count() < s.len()]
+                out = used or out[:1]
+            self.base = pl.DataFrame(out).with_row_index(RID)
+            self.sort_spec, self.filter_text = [], ""
+            self.view_idx = None
+            self._trim_empty_tail()
+        return self._mutate(fn)
+
+    @recorded
     def remove_empty_rows(self):
         def fn():
             before = self.total_rows
@@ -1461,8 +1532,20 @@ class Document:
             return data.slice(start, n) if idx is None else data.select(pl.all().gather(idx.slice(start, n)))
         return list(data.columns), total, chunk
 
+    def _trim_empty_tail(self):
+        """A new sheet is saved with the rows that are used, not with its empty rows below (like Excel)."""
+        if not getattr(self, "growable", False) or self.view_idx is not None or self.base.height < 2:
+            return
+        mask = pl.any_horizontal([pl.col(c).is_not_null() & (pl.col(c).cast(pl.String) != "") for c in self.columns])
+        last = self.base.select(pl.when(mask).then(pl.col(RID)).otherwise(None).max()).item()
+        if last is not None and last + 1 < self.base.height:
+            self.base = self.base.head(last + 1)
+
     def export_excel(self, path, view_only=False):
         from excel_io import EXCEL_MAX_ROWS, write_xlsx
+        self.commit()
+        if not view_only:
+            self._trim_empty_tail()
         cols, total, chunk = self._export_source(view_only)
         if total > 20 * (EXCEL_MAX_ROWS - 1):
             raise FormulaError(f"{total:,} rows would need {total // (EXCEL_MAX_ROWS - 1) + 1} Excel sheets. "
@@ -1477,6 +1560,8 @@ class Document:
             self.dirty = self.dirty if view_only else False
             return rows
         self.commit()
+        if not view_only:
+            self._trim_empty_tail()
         sep = separator or self.separator or ","
         tmp = path + ".tmp-gigarow"
         if view_only or self.sort_spec:

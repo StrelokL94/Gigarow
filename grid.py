@@ -533,6 +533,11 @@ class GridView(QAbstractScrollArea):
         self.ensure_visible(r0, c0)
 
     def ensure_visible(self, pos, c):
+        d = self.doc
+        if getattr(d, "growable", False) and pos >= d.n_rows - 3 and d.grow():     # new sheets never run out of rows
+            self._page = None
+            self._update_scrollbars()
+            self.viewport().update()
         vis = self.full_visible_rows()
         vb = self.verticalScrollBar()
         if pos < self.top:

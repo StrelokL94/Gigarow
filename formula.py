@@ -44,6 +44,24 @@ def letters_to_index(s: str) -> int:
     return n - 1
 
 
+def text_to_number(e):
+    """Text read as a number, the way people write them: 1234.5  1,5  1.234,56  1,234.56  12%  5,50 €  (bad -> null).
+    One separator is a decimal point/comma; with both, the last one is the decimal; repeated ones are thousands."""
+    s = e.cast(pl.String).str.strip_chars().str.replace_all(r"[\s\u00a0€$£]", "")
+    pct = s.str.ends_with("%")
+    s = s.str.strip_chars_end("%")
+    nd = s.str.count_matches(".", literal=True)
+    nc = s.str.count_matches(",", literal=True)
+    rev = s.str.reverse()
+    last_dot, last_com = rev.str.find(".", literal=True), rev.str.find(",", literal=True)
+    comma_dec = (nc > 0) & (((nd == 0) & (nc == 1)) | ((nd > 0) & (last_com < last_dot)))
+    cleaned = (pl.when(comma_dec).then(s.str.replace_all(".", "", literal=True).str.replace(",", ".", literal=True))
+               .when((nd > 1) & (nc == 0)).then(s.str.replace_all(".", "", literal=True))
+               .otherwise(s.str.replace_all(",", "", literal=True)))
+    val = cleaned.cast(pl.Float64, strict=False)
+    return pl.when(pct).then(val / 100).otherwise(val)
+
+
 def _is_text(dtype) -> bool:
     return dtype == pl.String or dtype == pl.Categorical
 
@@ -391,7 +409,8 @@ class Compiler:
             blank0 = False
         dt = self.dtype_of(node)
         if dt is not None and _is_text(dt):
-            conv = e.cast(pl.String).str.strip_chars().str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
+            conv = pl.coalesce(e.cast(pl.String).str.strip_chars().str.replace(",", ".", literal=True)
+                               .cast(pl.Float64, strict=False), text_to_number(e))
             if blank0 and node[0] in self._REF:
                 blank = e.is_null() | (e.cast(pl.String).str.strip_chars() == "")
                 return pl.when(blank).then(pl.lit(0.0)).otherwise(conv)
