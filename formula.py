@@ -248,7 +248,9 @@ _ALIASES = {
     "TEXTO": "TEXT", "FECHA": "DATE", "FILA": "ROW", "HALLAR": "SEARCH", "ENCONTRAR": "FIND",
     "UNICOS": "UNIQUE", "ÚNICOS": "UNIQUE", "ORDENAR": "SORT", "FILTRAR": "FILTER", "SECUENCIA": "SEQUENCE",
     "TEXTOANTES": "TEXTBEFORE", "TEXTODESPUES": "TEXTAFTER", "TEXTODESPUÉS": "TEXTAFTER", "CAMBIAR": "SWITCH",
-    "ELEGIR": "CHOOSE", "JERARQUIA": "RANK", "JERARQUIA.EQV": "RANK", "RANK.EQ": "RANK",
+    "ELEGIR": "CHOOSE", "INDICE": "INDEX", "COINCIDIR": "MATCH", "K.ESIMO.MAYOR": "LARGE",
+    "K.ESIMO.MENOR": "SMALL", "PERCENTIL": "PERCENTILE", "CUARTIL": "QUARTILE", "SUBTOTALES": "SUBTOTAL",
+    "JERARQUIA": "RANK", "JERARQUIA.EQV": "RANK", "RANK.EQ": "RANK",
 }
 
 _TEXT_FUNCS = {"CONCAT", "CONCATENATE", "TEXTJOIN", "UPPER", "LOWER", "PROPER", "TRIM", "LEFT", "RIGHT", "MID",
@@ -314,6 +316,12 @@ class Compiler:
         return node[0] in ("bracket", "name", "range")
 
     def dtype_of(self, node):
+        if node[0] == "sheet":
+            try:
+                frame, other = self._other_sheet(node)
+                return other.schema.get(other.resolve(node[2]))
+            except FormulaError:
+                return None
         if node[0] == "cell":
             try:
                 return self.schema.get(self._by_letters(node[1]))
@@ -375,7 +383,14 @@ class Compiler:
                 raise FormulaError(f"Unknown function {n[1]}()")
             return fn(n[2])
         if k == "sheet":
-            raise FormulaError("Columns of other sheets ('Sheet'!A:A) can be used in XLOOKUP and VLOOKUP")
+            frame, other = self._other_sheet(n)
+            col = other.resolve(n[2])
+            s = frame.get_column(col)
+            inner = n[2]
+            if inner[0] == "range" and inner[3]:
+                s = s.slice(inner[3] - 1, (inner[4] - inner[3] + 1) if inner[4] else None)
+            self.has_agg = True
+            return pl.lit(s)
         raise FormulaError(f"Cannot compile {k}")
 
     @staticmethod
@@ -569,11 +584,11 @@ class Compiler:
                 if all(w is not None for w in wins):
                     return {"sum": pl.sum_horizontal, "count": pl.sum_horizontal, "min": pl.min_horizontal,
                             "max": pl.max_horizontal}[how](wins)
-        if len(args) == 1 or any(a[0] == "range" for a in args):
+        if len(args) == 1 or any(a[0] in ("range", "sheet") for a in args):
             self.has_agg = True
         if not args:
             raise FormulaError(f"{name}() needs at least one argument")
-        if len(args) == 1 or any(a[0] == "range" for a in args):
+        if len(args) == 1 or any(a[0] in ("range", "sheet") for a in args):
             return self._scalar(self._agg_combined(how, name, args))
         return self._agg_rows(how, args)
 
@@ -651,10 +666,20 @@ class Compiler:
                     cond = s.str.to_lowercase() == val.lower()
                 return cond if op == "=" else ~cond
             return {"<": s < val, ">": s > val, "<=": s <= val, ">=": s >= val}[op]
-        return rng_expr == self.c(crit_node)
+        return _lookup_key(rng_expr) == _lookup_key(self.c(crit_node))
+
+    def _has_row_ref(self, node):
+        """True when an expression uses a value from the current row (a [Column], or a relative cell like A2)."""
+        if isinstance(node, (list, tuple)):
+            if node and node[0] in ("bracket", "name", "cell") and isinstance(node[0], str):
+                return self._per_row(node) if node[0] != "name" or self.lower.get(node[1].lower()) is not None else False
+            return any(self._has_row_ref(x) for x in node if isinstance(x, (list, tuple)))
+        return False
 
     def _per_row(self, node):
         """True when a criterion changes from row to row (A2 in a filled formula, [Column])."""
+        if node[0] in ("bin", "func", "neg"):
+            return self._has_row_ref(node[1:])
         if node[0] in ("bracket", "name"):
             return node[0] == "bracket" or self.lower.get(node[1].lower()) is not None or \
                 bool(re.fullmatch(r"[A-Za-z]{1,3}", node[1]))
@@ -662,34 +687,102 @@ class Compiler:
 
     def _grouped_if(self, how, pairs, target=None, fname="COUNTIF"):
         """COUNTIF(A:A, A2) filled down: for every row, count/sum/average the rows whose A equals this row's A.
-        Computed once per formula with a group-by, then looked up per row (fast on millions of rows)."""
+        Computed once per formula with a group-by, then looked up per row (fast on millions of rows).
+        The ranges may also be columns of ONE other sheet: SUMIFS(Sales!C:C, Sales!A:A, [Product])."""
         if self.frame is None:
             raise FormulaError(f"{fname}() with a criterion from each row is not available here")
+        if any(c_[0] in ("bin", "func", "neg") for _, c_ in pairs):
+            return self._dyn_ifs(how, pairs, target, fname)
+        nodes = [r for r, _ in pairs] + ([target] if target is not None else [])
+        sheets = {n[1].lower() for n in nodes if n[0] == "sheet"}
+        if sheets and (len(sheets) > 1 or any(n[0] != "sheet" for n in nodes)):
+            raise FormulaError(f"{fname}(): all the ranges must be on the same sheet")
+        if sheets:
+            src, comp = self._other_sheet(next(n for n in nodes if n[0] == "sheet"))
+            first = next(n for n in nodes if n[0] == "sheet")[2]
+            if first[0] == "range" and first[3]:
+                src = src.slice(first[3] - 1, (first[4] - first[3] + 1) if first[4] else None)
+            res_ = lambda n: comp.resolve(n[2])
+            local = False
+        else:
+            src, comp, local = self.frame, self, True
+            res_ = self.resolve
         keys_all, keys_row, conds = [], [], []
         for rng, crit in pairs:
-            col = self.resolve(rng)
-            self.deps.add(col)
+            col = res_(rng)
+            if local:
+                self.deps.add(col)
             if self._per_row(crit):
-                keys_all.append(pl.col(col).cast(pl.String).str.to_lowercase())
-                keys_row.append(self.c(crit).cast(pl.String).str.to_lowercase())
+                keys_all.append(_lookup_key(pl.col(col)))
+                keys_row.append(_lookup_key(self.c(crit)))
             else:
                 conds.append(self._crit(pl.col(col), crit).fill_null(False))
         sel = [pl.concat_str(keys_all, separator="\x1f").alias("k")]
         if target is not None:
-            tcol = self.resolve(target)
-            self.deps.add(tcol)
+            tcol = res_(target)
+            if local:
+                self.deps.add(tcol)
             sel.append(pl.col(tcol).cast(pl.Float64, strict=False).alias("v"))
         if conds:
             sel.append(pl.all_horizontal(conds).alias("c"))
-        tbl = self.frame.select(*sel)
+        tbl = src.lazy().select(*sel) if isinstance(src, pl.DataFrame) else src.select(*sel)
         if conds:
             tbl = tbl.filter(pl.col("c"))
         tbl = tbl.filter(pl.col("k").is_not_null() & (pl.col("k") != ""))
-        agg = {"count": pl.len().cast(pl.Float64), "sum": pl.col("v").sum(), "mean": pl.col("v").mean()}[how]
+        agg = {"count": pl.len().cast(pl.Float64), "sum": pl.col("v").sum(), "mean": pl.col("v").mean(),
+               "max": pl.col("v").max(), "min": pl.col("v").min()}[how]
         tbl = tbl.group_by("k").agg(agg.alias("r"))
-        default = {"count": 0.0, "sum": 0.0, "mean": float("inf")}[how]
+        if isinstance(tbl, pl.LazyFrame):
+            tbl = tbl.collect()
+        default = {"count": 0.0, "sum": 0.0, "mean": float("inf"), "max": 0.0, "min": 0.0}[how]
         key = pl.concat_str(keys_row, separator="\x1f")
         res = key.replace_strict(tbl["k"], tbl["r"].cast(pl.Float64), default=default, return_dtype=pl.Float64)
+        return res.cast(pl.Int64) if how == "count" else res
+
+    def _dyn_ifs(self, how, pairs, target, fname):
+        """Criteria built from the row, like ">="&[Date] or "<"&B2: evaluated once per DISTINCT combination."""
+        frame = self.frame
+        if isinstance(frame, pl.LazyFrame):
+            frame = frame.collect()
+        nodes = [r for r, _ in pairs] + ([target] if target is not None else [])
+        sheets = {n[1].lower() for n in nodes if n[0] == "sheet"}
+        if sheets and (len(sheets) > 1 or any(n[0] != "sheet" for n in nodes)):
+            raise FormulaError(f"{fname}(): all the ranges must be on the same sheet")
+        if sheets:
+            src, comp = self._other_sheet(next(n for n in nodes if n[0] == "sheet"))
+            res_ = lambda n: comp.resolve(n[2])
+            local = False
+        else:
+            src, comp, local = frame, self, True
+            res_ = self.resolve
+        cols = [res_(r) for r, _ in pairs]
+        tcol = res_(target) if target is not None else None
+        if local:
+            self.deps.update(cols + ([tcol] if tcol else []))
+        crit_exprs = [self.c(c_).cast(pl.String) if c_[0] != "str" else pl.lit(c_[1]) for _, c_ in pairs]
+        crit_exprs = [e.cast(pl.String) for e in crit_exprs]
+        uniq = frame.select([e.alias(f"c{i}") for i, e in enumerate(crit_exprs)]).unique()
+        if uniq.height * max(src.height, 1) > 400_000_000:
+            raise FormulaError(f"{fname}(): too many different criteria for this size; use a plain column as criterion")
+        rows_out = []
+        for vals in uniq.iter_rows():
+            if any(v is None for v in vals):
+                rows_out.append(None)
+                continue
+            conds = [self._crit(pl.col(c_), ("str", v)).fill_null(False) for c_, v in zip(cols, vals)]
+            sub = src.filter(pl.all_horizontal(conds))
+            if how == "count":
+                rows_out.append(float(sub.height))
+            else:
+                v_ = sub.get_column(tcol).cast(pl.Float64, strict=False)
+                r_ = {"sum": v_.sum, "mean": v_.mean, "max": v_.max, "min": v_.min}[how]()
+                rows_out.append(r_)
+        default = {"count": 0.0, "sum": 0.0, "mean": float("inf"), "max": 0.0, "min": 0.0}[how]
+        rows_out = [default if (r_ is None) else r_ for r_ in rows_out]
+        keys = [("\x1f".join("" if v is None else v for v in vals)) for vals in uniq.iter_rows()]
+        key = pl.concat_str([e.fill_null("") for e in crit_exprs], separator="\x1f")
+        res = key.replace_strict(pl.Series(keys, dtype=pl.String), pl.Series(rows_out, dtype=pl.Float64),
+                                 default=default, return_dtype=pl.Float64)
         return res.cast(pl.Int64) if how == "count" else res
 
     def f_COUNTIF(self, args):
@@ -748,9 +841,15 @@ class Compiler:
         return self._scalar(self.c(args[0]).filter(self._multi_cond(args[1:], "AVERAGEIFS")).mean())
 
     def f_MAXIFS(self, args):
+        pr = self._pairs_per_row(args[1:])
+        if pr:
+            return self._grouped_if("max", pr, args[0], "MAXIFS")
         return self._scalar(self.c(args[0]).filter(self._multi_cond(args[1:], "MAXIFS")).max())
 
     def f_MINIFS(self, args):
+        pr = self._pairs_per_row(args[1:])
+        if pr:
+            return self._grouped_if("min", pr, args[0], "MINIFS")
         return self._scalar(self.c(args[0]).filter(self._multi_cond(args[1:], "MINIFS")).min())
 
     # ---- logic
@@ -889,8 +988,100 @@ class Compiler:
         self._n(a, 2, 3, "RANK")
         asc = bool(self._lit(a[2], "RANK")) if len(a) > 2 else False
         self.has_agg = True
+        if a[1][0] == "sheet":
+            srt = self.num(a[1], False).drop_nulls().sort()
+            ser = pl.select(srt).to_series()
+            v = self.num(a[0])
+            if asc:
+                return pl.lit(ser).search_sorted(v, side="left").cast(pl.Int64) + 1
+            return (ser.len() - pl.lit(ser).search_sorted(v, side="right")).cast(pl.Int64) + 1
         col = self.num(a[1])
         return col.rank("min", descending=not asc).cast(pl.Int64)
+
+    def _series_of(self, node, fname):
+        """The values of a column (this sheet or another one) as a plain Series, for INDEX / MATCH."""
+        if node[0] == "sheet":
+            return pl.select(self.c(node)).to_series()
+        if self.colish(node):
+            col = self.resolve(node)
+            if self.frame is None:
+                raise FormulaError(f"{fname}() is not available here")
+            self.deps.add(col)
+            fr = self.frame.collect() if isinstance(self.frame, pl.LazyFrame) else self.frame
+            ser = fr.get_column(col)
+            if node[0] == "range" and node[3]:
+                ser = ser.slice(node[3] - 1, (node[4] - node[3] + 1) if node[4] else None)
+            return ser
+        raise FormulaError(f"{fname}() needs a column like [Name] or A:A")
+
+    def f_MATCH(self, a):
+        """MATCH(value, column, 0): the position (1 = first row) of the value in the column; exact match."""
+        self._n(a, 2, 3, "MATCH")
+        if len(a) == 3 and self._lit(a[2], "MATCH") != 0:
+            raise FormulaError("MATCH: only exact matches are supported (use 0 as third argument)")
+        ser = self._series_of(a[1], "MATCH")
+        tbl = pl.DataFrame({"k": ser}).select(_lookup_key(pl.col("k")).alias("k")) \
+            .with_row_index("p").drop_nulls("k").unique(subset="k", keep="first")
+        self.has_agg = True
+        return _lookup_key(self.c(a[0])).replace_strict(tbl["k"], (tbl["p"] + 1).cast(pl.Int64), default=None,
+                                                        return_dtype=pl.Int64)
+
+    def f_INDEX(self, a):
+        """INDEX(column, row): the value at that position of the column (works with MATCH)."""
+        self._n(a, 2, 3, "INDEX")
+        if len(a) == 3 and not (a[2][0] == "num" and a[2][1] in (0, 1)):
+            raise FormulaError("INDEX(column, row): only one column at a time")
+        ser = self._series_of(a[0], "INDEX")
+        self.has_agg = True
+        if not self._has_row_ref(a[1]):                      # one fixed position -> one value for every row
+            k = pl.select(self.num(a[1])).item()
+            k = None if k is None else int(k)
+            return pl.lit(ser[k - 1] if k is not None and 1 <= k <= ser.len() else None)
+        idx = self.num(a[1]).cast(pl.Int64, strict=False) - 1
+        ok = idx.is_not_null() & (idx >= 0) & (idx < ser.len())
+        self.has_agg = True
+        return pl.when(ok).then(pl.lit(ser).gather(pl.when(ok).then(idx).otherwise(0))).otherwise(None)
+
+    def _kth(self, a, fname, desc):
+        self._n(a, 2, 2, fname)
+        k = int(self._lit(a[1], fname))
+        if k < 1:
+            raise FormulaError(f"{fname}(): k must be 1 or more")
+        self.has_agg = True
+        return self._scalar(self.num(a[0], False).drop_nulls().sort(descending=desc).slice(k - 1, 1).first())
+
+    def f_LARGE(self, a):
+        return self._kth(a, "LARGE", True)
+
+    def f_SMALL(self, a):
+        return self._kth(a, "SMALL", False)
+
+    def f_PERCENTILE(self, a):
+        self._n(a, 2, 2, "PERCENTILE")
+        q = float(self._lit(a[1], "PERCENTILE"))
+        if not 0 <= q <= 1:
+            raise FormulaError("PERCENTILE(): k must be between 0 and 1")
+        self.has_agg = True
+        return self._scalar(self.num(a[0], False).quantile(q, "linear"))
+
+    def f_QUARTILE(self, a):
+        self._n(a, 2, 2, "QUARTILE")
+        q = int(self._lit(a[1], "QUARTILE"))
+        if not 0 <= q <= 4:
+            raise FormulaError("QUARTILE(): quart must be 0 to 4")
+        self.has_agg = True
+        return self._scalar(self.num(a[0], False).quantile(q / 4, "linear"))
+
+    def f_SUBTOTAL(self, a):
+        """SUBTOTAL(9, range): 1 AVERAGE, 2 COUNT, 3 COUNTA, 4 MAX, 5 MIN, 6 PRODUCT, 7 STDEV, 9 SUM (+100 = same)."""
+        if len(a) < 2:
+            raise FormulaError("SUBTOTAL(function_num, range)")
+        n = int(self._lit(a[0], "SUBTOTAL")) % 100
+        names = {1: "AVERAGE", 2: "COUNT", 3: "COUNTA", 4: "MAX", 5: "MIN", 6: "PRODUCT", 7: "STDEV", 9: "SUM",
+                 10: "VAR", 11: "MEDIAN"}
+        if n not in names:
+            raise FormulaError("SUBTOTAL: function number must be 1-7, 9 or 101-107, 109")
+        return self._agg_func(names[n], a[1:])
 
     def f_ISDUPLICATE(self, args):
         """ISDUPLICATE(col1, [col2], …): TRUE on rows whose values appear more than once (filter for duplicates)."""
@@ -1025,6 +1216,18 @@ class Compiler:
         if len(a) < 3:
             raise FormulaError("TEXTJOIN(delimiter, ignore_empty, text1, ...)")
         sep = self._lit(a[0], "TEXTJOIN", str)
+        if any(x[0] == "sheet" for x in a[2:]):          # a whole column of another sheet -> one text
+            keep = not (a[1][0] == "bool" and a[1][1] is False)
+            items = []
+            for x in a[2:]:
+                ser = pl.select(self.c(x)).to_series() if x[0] == "sheet" else None
+                if ser is None:
+                    raise FormulaError("TEXTJOIN: mix of other-sheet columns and this sheet is not supported")
+                items += [("" if v is None else (str(int(v)) if isinstance(v, float) and v == int(v) else str(v)))
+                          for v in ser.to_list()]
+            if keep:
+                items = [i for i in items if i != ""]
+            return pl.lit(sep.join(items))
         parts = [self.shown(x, self.c(x)) for x in self._split_block(a[2:])]
         if a[1][0] == "bool" and a[1][1] is False:
             return pl.concat_str(parts, separator=sep)
@@ -1144,6 +1347,9 @@ class Compiler:
 
     def _other_sheet(self, node):
         """(frame, compiler) of the sheet a 'Sheet'!… reference points to."""
+        cache = self.__dict__.setdefault("_sheet_cache", {})
+        if node[1].lower() in cache:
+            return cache[node[1].lower()]
         doc = SHEET_LOOKUP(node[1]) if SHEET_LOOKUP else None
         if doc is None:
             names = SHEET_NAMES() if SHEET_NAMES else []
@@ -1152,7 +1358,8 @@ class Compiler:
             raise FormulaError(f"There is no open sheet called '{node[1]}'.{hint}")
         from autofilter import _base_lazy, _collect
         frame = _collect(doc, _base_lazy(doc))
-        return frame, Compiler(doc.columns, doc.schema, self.rid)
+        cache[node[1].lower()] = (frame, Compiler(doc.columns, doc.schema, self.rid))
+        return cache[node[1].lower()]
 
     def _lookup(self, value_node, key_col, ret_col, default_node=None, frame=None):
         frame = frame if frame is not None else self.frame
@@ -1244,7 +1451,9 @@ Aggregates  (one column → a single value repeated on every row)
   With several arguments they work across the row:  SUM([Q1],[Q2],[Q3])
 Conditional
   COUNTIF(range, ">10")  SUMIF(range, "Madrid", sum_range)  AVERAGEIF
-  COUNTIFS SUMIFS AVERAGEIFS MAXIFS MINIFS   (criteria like ">=5", "<>x", "ab*")
+  COUNTIFS SUMIFS AVERAGEIFS MAXIFS MINIFS   (criteria like ">=5", "<>x", "ab*", ">="&[Date])
+  Other sheets work in all of them:  =SUMIFS(Sales![Amount], Sales![Product], [Product])
+  MATCH INDEX LARGE SMALL PERCENTILE QUARTILE SUBTOTAL RANK TEXTJOIN
 Logic
   IF IFS AND OR NOT XOR IFERROR IFNA ISBLANK ISNUMBER ISTEXT NA
 Math

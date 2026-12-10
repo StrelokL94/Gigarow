@@ -349,6 +349,11 @@ class DiskDocument(Document):
         blk = self._source(overlay=False).slice(offset, n).collect()
         return self._format_block(blk)
 
+    def nonempty_mask(self, ci):
+        c = self.columns[ci]
+        s = self._source(overlay=False).select(pl.col(c)).collect().get_column(c)
+        return s.is_not_null() & (s.cast(pl.String) != "")
+
     def cell_value(self, rid, col):
         if (rid, col) in self.overlay:
             return self.overlay[(rid, col)]

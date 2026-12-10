@@ -108,6 +108,13 @@ _F = [
     ("TEXTAFTER", "Text", "TEXTAFTER(text, delimiter, [instance])", "The text after the delimiter, e.g. the domain of an e-mail address.", "El texto después del delimitador, p. ej. el dominio de un e-mail."),
     ("SWITCH", "Logical", "SWITCH(value, match1, result1, …, [default])", "Compares a value with a list and returns the matching result.", "Compara un valor con una lista y devuelve el resultado que coincide."),
     ("CHOOSE", "Lookup", "CHOOSE(index, value1, value2, …)", "Returns the value in position index.", "Devuelve el valor de la posición indicada."),
+    ("MATCH", "Lookup", "MATCH(lookup_value, column, 0)", "Position (1 = first row) of a value in a column, also in another sheet. Exact match.", "Posición de un valor en una columna, también de otra hoja. Coincidencia exacta."),
+    ("INDEX", "Lookup", "INDEX(column, row)", "The value at a position of a column; combine with MATCH.", "El valor en una posición de una columna; combínala con COINCIDIR."),
+    ("LARGE", "Statistical", "LARGE(range, k)", "The k-th largest value.", "El k-ésimo valor mayor."),
+    ("SMALL", "Statistical", "SMALL(range, k)", "The k-th smallest value.", "El k-ésimo valor menor."),
+    ("PERCENTILE", "Statistical", "PERCENTILE(range, k)", "The k-th percentile, k between 0 and 1.", "El percentil k, entre 0 y 1."),
+    ("QUARTILE", "Statistical", "QUARTILE(range, quart)", "Quartile 0 to 4.", "Cuartil de 0 a 4."),
+    ("SUBTOTAL", "Math", "SUBTOTAL(function_num, range)", "Subtotal: 9 = SUM, 1 = AVERAGE, 2 = COUNT, 4 = MAX, 5 = MIN.", "Subtotal: 9 = SUMA, 1 = PROMEDIO, 2 = CONTAR, 4 = MAX, 5 = MIN."),
     ("VLOOKUP", "Lookup", "VLOOKUP(lookup_value, table_range, col_index, [FALSE])", "Looks up a value in the first column of a range and returns a column of that row.", "Busca un valor en la primera columna de un rango y devuelve otra columna."),
 ]
 
@@ -122,7 +129,7 @@ _ES_NAME = {"SUM": "SUMA", "AVERAGE": "PROMEDIO", "COUNT": "CONTAR", "COUNTA": "
             "ISBLANK": "ESBLANCO", "ISNUMBER": "ESNUMERO", "VALUE": "VALOR", "TEXT": "TEXTO", "DATE": "FECHA",
             "ROW": "FILA", "SEARCH": "HALLAR", "FIND": "ENCONTRAR", "UNIQUE": "UNICOS", "SORT": "ORDENAR",
             "FILTER": "FILTRAR", "SEQUENCE": "SECUENCIA", "TEXTBEFORE": "TEXTOANTES", "TEXTAFTER": "TEXTODESPUES",
-            "SWITCH": "CAMBIAR", "CHOOSE": "ELEGIR", "RANK": "JERARQUIA"}
+            "SWITCH": "CAMBIAR", "CHOOSE": "ELEGIR", "MATCH": "COINCIDIR", "INDEX": "INDICE", "LARGE": "K.ESIMO.MAYOR", "SMALL": "K.ESIMO.MENOR", "PERCENTILE": "PERCENTIL", "QUARTILE": "CUARTIL", "SUBTOTAL": "SUBTOTALES", "RANK": "JERARQUIA"}
 
 MOST_USED = ["SUM", "AVERAGE", "IF", "COUNT", "COUNTIF", "SUMIF", "XLOOKUP", "VLOOKUP", "UNIQUE", "ROUND", "MAX",
              "MIN", "IFERROR", "CONCAT", "TODAY"]

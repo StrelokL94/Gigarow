@@ -19,7 +19,7 @@ ES = {
     "Save": "Guardar", "Save as…": "Guardar como…", "Export filtered rows…": "Exportar filas filtradas…",
     "Close tab": "Cerrar pestaña", "Exit": "Salir", "Undo": "Deshacer", "Redo": "Rehacer", "Copy": "Copiar",
     "Paste": "Pegar", "Clear contents": "Borrar contenido", "Fill down": "Rellenar hacia abajo",
-    "Find…": "Buscar…", "Replace…": "Reemplazar…", "Go to row…": "Ir a la fila…", "Sort A → Z": "Ordenar A → Z",
+    "Find…": "Buscar…", "Replace…": "Reemplazar…", "Go to row…": "Ir a la fila…", "Go to…": "Ir a…", "Go to": "Ir a", "Reference (C1500, A1:C20, 250000 or F):": "Referencia (C1500, A1:C20, 250000 o F):", "Sort A → Z": "Ordenar A → Z",
     "Sort Z → A": "Ordenar Z → A", "Custom sort…": "Orden personalizado…", "Filter…": "Filtrar…",
     "Filter this column…": "Filtrar esta columna…", "Filter by selected cell's value": "Filtrar por el valor de la celda",
     "Clear sort && filter": "Quitar orden y filtro", "Remove duplicates…": "Quitar duplicados…",
@@ -634,7 +634,7 @@ ES.update({
     "First / last cell": "Primera / última celda", "Fix": "Corregir", "Fix similar spellings": "Corregir escrituras parecidas",
     "Fix similar spellings…": "Corregir escrituras parecidas…", "Fix spellings": "Corregir escrituras",
     "Format cells where:": "Dar formato a las celdas que:", "Format with:": "Formato:", "Formulas like Excel": "Fórmulas como en Excel",
-    "Freeze": "Inmovilizar", "Freeze\ncolumns": "Inmovilizar\ncolumnas",
+    "Freeze": "Inmovilizar", "Freeze\ncolumns": "Inmovilizar\ncolumnas", "Freeze\npanes": "Inmovilizar\npaneles", "Freeze top row": "Inmovilizar fila superior", "Unfreeze panes": "Movilizar paneles", "Freeze panes (rows above and columns left of the selected cell)": "Inmovilizar paneles (filas encima y columnas a la izquierda de la celda)", "Frozen: ": "Inmovilizado: ", "Panes unfrozen.": "Paneles movilizados.",
     "Freeze columns up to the selection": "Inmovilizar columnas hasta la selección",
     "Freeze first column": "Inmovilizar la primera columna", "Gigarow project (*.gigarow)": "Proyecto de Gigarow (*.gigarow)",
     "Gigarow project – keeps formulas, formats and all open sheets (*.gigarow)":

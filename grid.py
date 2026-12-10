@@ -203,6 +203,7 @@ class GridView(QAbstractScrollArea):
         self.top = 0
         self.hx = 0
         self.frozen_cols = 0             # first columns that do not scroll (View ▸ Freeze)
+        self.frozen_rows = 0             # first rows that do not scroll (Freeze Panes)
         self.summary_on = False          # the summary row under the headers (View ▸ Summary row)
         self.summary: dict[str, str] = {}   # column name -> function key (sum, avg, …)
         self._sum_vals: dict[str, object] = {}
@@ -264,6 +265,36 @@ class GridView(QAbstractScrollArea):
         if name in self.hidden:
             return 0
         return max(8, round(self.colw.get(name, DEF_W) * self.zoom))
+
+    # ---- vertical geometry with frozen rows: screen slot i shows row i (i < F) or row stop + i - F
+    def nfrows(self):
+        if not self.frozen_rows:
+            return 0
+        return max(0, min(self.frozen_rows, self.doc.n_rows - 1, self.full_visible_rows() - 2))
+
+    @property
+    def stop(self):
+        """First scrolled row shown below the frozen rows (the same as top when nothing is frozen)."""
+        return self.top + self.nfrows()
+
+    def slot_of(self, pos):
+        F = self.nfrows()
+        if pos < F:
+            return pos
+        st = self.top + F
+        return F + pos - st if pos >= st else None
+
+    def pos_of_slot(self, i):
+        F = self.nfrows()
+        return i if i < F else self.top + F + (i - F)
+
+    def _slot_top(self, r):
+        F = self.nfrows()
+        return r if r < F else F + max(r, self.top + F) - (self.top + F)
+
+    def _slot_bottom(self, r):
+        F = self.nfrows()
+        return r + 1 if r < F else F + max(r + 1, self.top + F) - (self.top + F)
 
     # ---- horizontal geometry with frozen columns
     def nfrozen(self):
@@ -338,7 +369,8 @@ class GridView(QAbstractScrollArea):
         self._sync_cols()
         c = max(0, min(c, len(self.cum) - 2))
         x = self.xpos(c)
-        y = self.hh + (pos - self.top) * self.rh
+        sl = self.slot_of(pos)
+        y = self.hh + (sl if sl is not None else -100000) * self.rh
         return QRect(x, y, self.cum[c + 1] - self.cum[c], self.rh)
 
     def col_at(self, x):
@@ -351,8 +383,8 @@ class GridView(QAbstractScrollArea):
 
     def row_at(self, y):
         if y < self.hh:
-            return self.top - 1
-        return self.top + (y - self.hh) // self.rh
+            return self.stop - 1
+        return self.pos_of_slot((y - self.hh) // self.rh)
 
     def hit(self, p: QPoint):
         x, y = p.x(), p.y()
@@ -385,10 +417,20 @@ class GridView(QAbstractScrollArea):
         busy = getattr(self.main, "_busy", False)
         if busy and self._page is not None:
             return self._page            # the document is being changed in the background: show the last page
-        if self._page is None or self._page[0] != self.top or self._page[1] < n or \
+        F = self.nfrows()
+        key = (self.top, F)
+        if self._page is None or self._page[0] != key or self._page[1] < n or \
                 (self._page[2] and len(self._page[2][0]) != ncols):
-            rows, rids, edited = self.doc.get_block(self.top, n) if self.doc.n_rows else ([], [], set())
-            self._page = (self.top, n, rows, rids, edited, self._formula_cells(rids))
+            if not self.doc.n_rows:
+                rows, rids, edited = [], [], set()
+            elif F:
+                rows, rids, edited = self.doc.get_block(0, F)
+                r2, i2, e2 = self.doc.get_block(self.top + F, max(1, n - F))
+                rows, rids = rows + r2, rids + i2
+                edited = set(edited) | {(r + F, c) for r, c in e2}
+            else:
+                rows, rids, edited = self.doc.get_block(self.top, n)
+            self._page = (key, n, rows, rids, edited, self._formula_cells(rids))
         return self._page
 
     def _formula_cells(self, rids):
@@ -475,8 +517,8 @@ class GridView(QAbstractScrollArea):
 
     def cell_text(self, pos, c):
         pg = self.page()
-        local = pos - pg[0]
-        if 0 <= local < len(pg[2]):
+        local = self.slot_of(pos)
+        if local is not None and 0 <= local < len(pg[2]):
             return pg[2][local][c]
         rows, _, _ = self.doc.get_block(pos, 1)
         return rows[0][c] if rows else ""
@@ -538,10 +580,15 @@ class GridView(QAbstractScrollArea):
             self._page = None
             self._update_scrollbars()
             self.viewport().update()
+        if getattr(d, "growable", False) and c >= d.n_cols - 3 and d.grow_cols():     # ... and never out of columns
+            self.invalidate()
         vis = self.full_visible_rows()
         vb = self.verticalScrollBar()
-        if pos < self.top:
-            vb.setValue(pos)
+        F = self.nfrows()
+        if pos < F:
+            pass
+        elif pos < self.top + F:
+            vb.setValue(pos - F)
         elif pos >= self.top + vis:
             vb.setValue(pos - vis + 1)
         k = self.nfrozen()
@@ -673,6 +720,11 @@ class GridView(QAbstractScrollArea):
             p.setClipRect(self.rhw, self.hh, W - self.rhw, H - self.hh)
             p.setPen(QPen(QColor(t["text_muted"]), 2))
             p.drawLine(edge, self.hh, edge, H)
+        if self.nfrows():
+            p.setClipRect(0, self.hh, W, H - self.hh)
+            p.setPen(QPen(QColor(t["text_muted"]), 2))
+            yy = self.hh + self.nfrows() * self.rh - 1
+            p.drawLine(0, yy, data_right, yy)
         p.restore()
 
         # --- headers
@@ -709,8 +761,8 @@ class GridView(QAbstractScrollArea):
         r0, c0, r1, c1 = blk
         x0 = self.xpos(c0)
         x1 = self.xpos(c1 + 1)
-        y0 = self.hh + (r0 - self.top) * self.rh
-        y1 = self.hh + (r1 + 1 - self.top) * self.rh
+        y0 = self.hh + self._slot_top(r0) * self.rh
+        y1 = self.hh + self._slot_bottom(r1) * self.rh
         H = self.viewport().height()
         y0, y1 = max(y0, self.hh - 4), min(y1, H + 4)
         return QRect(x0, y0, x1 - x0, y1 - y0) if y1 > y0 else None
@@ -767,8 +819,8 @@ class GridView(QAbstractScrollArea):
 
     def _repaint_cell_text(self, p, pos, c):
         pg = self.page()
-        local = pos - pg[0]
-        if not (0 <= local < len(pg[2])):
+        local = self.slot_of(pos)
+        if local is None or not (0 <= local < len(pg[2])):
             return
         txt = format_number(pg[2][local][c], self.formats.get(self.doc.columns[c]))
         if not txt:
@@ -783,10 +835,11 @@ class GridView(QAbstractScrollArea):
 
     def handle_rect(self):
         r0, c0, r1, c1 = self.block()
-        if not (self.top <= r1 < self.top + self.full_visible_rows() + 1):
+        F = self.nfrows()
+        if not (r1 < F or self.top + F <= r1 < self.top + self.full_visible_rows() + 1):
             return None
         x = self.xpos(c1 + 1)
-        y = self.hh + (r1 + 1 - self.top) * self.rh
+        y = self.hh + self._slot_bottom(r1) * self.rh
         s = max(5, round(6 * self.zoom))
         return QRect(x - s // 2 - 1, y - s // 2 - 1, s, s)
 
@@ -1007,7 +1060,7 @@ class GridView(QAbstractScrollArea):
         whole = self.mode in ("rows", "all")
         p.setFont(self.f_small)
         for i in range(nvis):
-            pos = top + i
+            pos = self.pos_of_slot(i)
             y = self.hh + i * self.rh
             sel = r0 <= pos <= r1
             if sel:
@@ -1202,8 +1255,7 @@ class GridView(QAbstractScrollArea):
             dr, dc = nav[k]
             r, c = self.ext if shift else self.active
             if ctrl:
-                r = (doc.n_rows - 1 if dr > 0 else 0) if dr else r
-                c = (doc.n_cols - 1 if dc > 0 else 0) if dc else c
+                r, c = self.edge_jump(r, c, dr, dc)
             else:
                 r, c = r + dr, c + dc
             if dc and self.hidden:                 # step over hidden columns
@@ -1269,10 +1321,54 @@ class GridView(QAbstractScrollArea):
         if k == Qt.Key_A and ctrl:
             self.set_selection(self.active, None, mode="all", ensure=False)
             return
+        if k == Qt.Key_Space and ctrl and shift:
+            self.set_selection(self.active, None, mode="all", ensure=False)
+            return
+        if k == Qt.Key_Backspace and ctrl:                    # scroll back to the active cell
+            self.ensure_visible(*self.active)
+            self.viewport().update()
+            return
+        if ctrl and k == Qt.Key_Semicolon and not shift:      # Ctrl+;  today's date
+            import datetime as _d
+            return self.main.commit_entry(_d.date.today().isoformat(), block=False)
+        if ctrl and shift and k in (Qt.Key_Colon, Qt.Key_Semicolon):   # Ctrl+Shift+:  current time
+            import datetime as _d
+            return self.main.commit_entry(_d.datetime.now().strftime("%H:%M"), block=False)
         txt = e.text()
         if txt and txt.isprintable() and not ctrl and not (mods & Qt.AltModifier):
             return self.start_edit(txt, enter_mode=True)
         super().keyPressEvent(e)
+
+    def edge_jump(self, r, c, dr, dc):
+        """Ctrl+Arrow like Excel: to the end of the block of filled cells, or to the next filled cell, or the sheet edge."""
+        doc = self.doc
+        try:
+            if dr:
+                m = doc.nonempty_mask(c)
+                i, n = r, m.len()
+            else:
+                row = doc.get_block(r, 1)[0]
+                m = pl.Series([v != "" for v in row[0]], dtype=pl.Boolean) if row else pl.Series([], dtype=pl.Boolean)
+                i, n = c, m.len()
+        except Exception:
+            return ((doc.n_rows - 1 if dr > 0 else 0) if dr else r, (doc.n_cols - 1 if dc > 0 else 0) if dc else c)
+        if n == 0:
+            return r, c
+        step = 1 if (dr + dc) > 0 else -1
+        if step < 0:                                   # same logic on the reversed data
+            m = m.reverse()
+            i = n - 1 - i
+        nxt_filled = i + 1 < n and m[i] and m[i + 1]
+        if nxt_filled:
+            gaps = (~m.slice(i + 1)).arg_true()
+            j = i + int(gaps[0]) if len(gaps) else n - 1
+        else:
+            fills = m.slice(i + 1).arg_true()
+            j = i + 1 + int(fills[0]) if len(fills) else n - 1
+        j = min(max(j, 0), n - 1)
+        if step < 0:
+            j = n - 1 - j
+        return (j, c) if dr else (r, j)
 
     def event(self, e):
         # keep Tab inside the grid instead of moving focus to the next widget
@@ -1322,7 +1418,7 @@ class GridView(QAbstractScrollArea):
         if e.button() == Qt.RightButton:
             if area == "colhdr":
                 if not (self.mode in ("cols", "all") and self.block()[1] <= c <= self.block()[3]):
-                    self.set_selection((self.top, c), None, mode="cols", ensure=False)
+                    self.set_selection((self.stop, c), None, mode="cols", ensure=False)
                 self.sheet.header_menu(self.viewport().mapToGlobal(pos), c)
             elif area in ("cell", "rowhdr"):
                 r0, c0, r1, c1 = self.block()
@@ -1373,7 +1469,7 @@ class GridView(QAbstractScrollArea):
                 self.viewport().update()
                 self.selection_changed.emit()
             else:
-                self.set_selection((self.top, c), None, mode="cols", ensure=False)
+                self.set_selection((self.stop, c), None, mode="cols", ensure=False)
                 self.main.statusBar().showMessage(tr("Tip: drag the selected header to move the column."), 4000)
             self.drag = "cols"
             return
@@ -1448,7 +1544,7 @@ class GridView(QAbstractScrollArea):
 
     def _drag_to(self, pos):
         _, r, c = self.hit(pos)
-        r = self.clamp_row(self.row_at(pos.y())) if pos.y() >= self.hh else self.clamp_row(self.top - 1)
+        r = self.clamp_row(self.row_at(pos.y())) if pos.y() >= self.hh else self.clamp_row(self.stop - 1)
         c = self.clamp_col(self.col_at(max(pos.x(), self.rhw)))
         if self.drag == "select":
             if (r, c) != self.ext:
@@ -1531,7 +1627,7 @@ class GridView(QAbstractScrollArea):
                 self.main.move_columns(self.sheet, b0, b1, gap)
             self.viewport().update()
         elif d == "movecol_pending":
-            self.set_selection((self.top, self.drag_start[1]), None, mode="cols", ensure=False)
+            self.set_selection((self.stop, self.drag_start[1]), None, mode="cols", ensure=False)
         elif d in ("point", "pointcol"):
             ed = self._point_target()
             if ed is not None:

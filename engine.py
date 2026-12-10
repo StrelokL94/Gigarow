@@ -441,6 +441,22 @@ class Document:
         self.base = pl.concat([b, empty], how="vertical").with_row_index(RID)
         return True
 
+    def grow_cols(self, count=26):
+        """A new sheet gets more empty columns (next letters, like Excel) when the cursor nears the last one."""
+        if self.view_idx is not None or not getattr(self, "growable", False):
+            return False
+        from formula import col_letter
+        k, new = self.n_cols, []
+        while len(new) < count and k < 16384:
+            name = col_letter(k)
+            if name not in self.columns:
+                new.append(name)
+            k += 1
+        if not new:
+            return False
+        self.base = self.base.with_columns([pl.lit(None, dtype=pl.String).alias(n) for n in new])
+        return True
+
     # ---- basic info
     @property
     def columns(self):
@@ -485,6 +501,24 @@ class Document:
         else:
             blk = self.base.select(pl.all().gather(self.view_idx.slice(offset, n)))
         return self._format_block(blk)
+
+    def nonempty_mask(self, ci):
+        """Which rows of the current view have something in column number ci (for Ctrl+Arrow, like Excel)."""
+        c = self.columns[ci]
+        s = self.base.get_column(c)
+        if self.view_idx is not None:
+            s = s.gather(self.view_idx)
+        m = s.is_not_null() & (s.cast(pl.String) != "")
+        ov = [(rid, v) for (rid, cc), v in self.overlay.items() if cc == c]
+        if ov and len(ov) <= 300:
+            rid_s = self.base.get_column(RID)
+            if self.view_idx is not None:
+                rid_s = rid_s.gather(self.view_idx)
+            for rid, v in ov:
+                pos = (rid_s == rid).arg_true()
+                if len(pos):
+                    m = m.scatter(pos, [v not in (None, "")] * len(pos))
+        return m
 
     def _format_block(self, blk):
         rids = blk.get_column(RID).to_list()
@@ -1540,6 +1574,12 @@ class Document:
         last = self.base.select(pl.when(mask).then(pl.col(RID)).otherwise(None).max()).item()
         if last is not None and last + 1 < self.base.height:
             self.base = self.base.head(last + 1)
+        cols = list(self.columns)
+        used = [bool(self.base.select((pl.col(c).is_not_null() & (pl.col(c).cast(pl.String) != "")).any()).item())
+                or c in self.formulas for c in cols]
+        keep = max((i for i, u in enumerate(used) if u), default=-1) + 1
+        if 0 < keep < len(cols):                 # unused empty columns at the right are not saved
+            self.base = self.base.drop(cols[keep:])
 
     def export_excel(self, path, view_only=False):
         from excel_io import EXCEL_MAX_ROWS, write_xlsx

@@ -17,7 +17,7 @@ import urllib.request
 import polars as pl
 from PySide6.QtCore import (QObject, QPoint, QRunnable, QSettings, QSize, Qt,
                             QThreadPool, QTimer, QUrl, Signal)
-from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QKeySequence
+from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QStackedWidget,
                                QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
@@ -1005,6 +1005,8 @@ class MainWindow(QMainWindow):
 
         self.lbl_mode = QLabel(tr("Ready"))
         self.lbl_info = QLabel()
+        self.lbl_file = QLabel()
+        self.lbl_file.setStyleSheet("font-weight: 600;")
         self.lbl_sel = QLabel()
         self.lbl_cpu = QLabel(tr(f"⚙ {os.cpu_count()} CPU threads · Polars pool {pl.thread_pool_size()}"))
         sb = self.statusBar()
@@ -1014,6 +1016,7 @@ class MainWindow(QMainWindow):
         self._flash_timer.setSingleShot(True)
         self._flash_timer.timeout.connect(self.update_status)
         sb.addWidget(self.lbl_mode)
+        sb.addWidget(self.lbl_file)
         sb.addWidget(self.lbl_info, 1)
         sb.addPermanentWidget(self.lbl_sel)
         sb.addPermanentWidget(self.lbl_cpu)
@@ -1071,6 +1074,7 @@ class MainWindow(QMainWindow):
         A("open_opts", "Open with options…", self.open_with_options, icon="folder-clock")
         A("save", "Save", self.save, "Ctrl+S", icon="save")
         A("save_as", "Save as…", self.save_as, "Ctrl+Shift+S", icon="save")
+        QShortcut(QKeySequence("F12"), self, activated=self.save_as)
         A("export_view", "Export filtered rows…", self.export_view, icon="file-output")
         A("close_tab", "Close tab", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W", icon="x")
         A("quit", "Exit", self.close, "Ctrl+Q", icon="log-out")
@@ -1087,7 +1091,7 @@ class MainWindow(QMainWindow):
         A("select_all", "Select all", self.select_all, icon="table-2")
         A("find", "Find…", lambda: self.show_find(False), "Ctrl+F", icon="search")
         A("replace", "Replace…", lambda: self.show_find(True), "Ctrl+H", icon="replace")
-        A("goto", "Go to row…", self.goto_dialog, "Ctrl+G", icon="text-search")
+        A("goto", "Go to…", self.goto_dialog, "Ctrl+G", icon="text-search")
         A("sort_asc", "Sort A → Z", lambda: self.quick_sort(False), icon="arrow-up-a-z")
         A("sort_desc", "Sort Z → A", lambda: self.quick_sort(True), icon="arrow-down-z-a")
         A("sort", "Custom sort…", self.sort_dialog, icon="list-filter")
@@ -1115,8 +1119,8 @@ class MainWindow(QMainWindow):
         A("change_type", "Change type…", self.change_type, icon="type")
         A("materialize", "Convert formula to values", self.materialize, icon="layers")
         A("delete_col", "Delete column(s)", self.delete_columns, icon="trash-2")
-        A("move_left", "Move column left", lambda: self.move_column(-1), "Ctrl+Shift+Left", icon="arrow-big-left")
-        A("move_right", "Move column right", lambda: self.move_column(1), "Ctrl+Shift+Right", icon="arrow-big-right")
+        A("move_left", "Move column left", lambda: self.move_column(-1), "Ctrl+Alt+Left", icon="arrow-big-left")
+        A("move_right", "Move column right", lambda: self.move_column(1), "Ctrl+Alt+Right", icon="arrow-big-right")
         A("insert_row", "Insert row", self.insert_row, "Ctrl+Shift++", icon="between-horizontal-start")
         A("delete_rows", "Delete selected rows", self.delete_rows, "Ctrl+-", icon="list-x")
         A("autofit", "AutoFit column width", self.autofit, icon="arrow-left-right")
@@ -1146,7 +1150,7 @@ class MainWindow(QMainWindow):
         A("settings", "Settings…", lambda: SettingsDialog(self).exec(), "Ctrl+,", icon="settings")
         A("zoom_in", "Zoom in", lambda: self.zoom_step(1), "Ctrl+=", icon="zoom-in")
         A("zoom_out", "Zoom out", lambda: self.zoom_step(-1), "Ctrl+_", icon="zoom-out")
-        A("zoom_100", "100%", lambda: self.set_zoom(1.0), "Ctrl+0", icon="table")
+        A("zoom_100", "100%", lambda: self.set_zoom(1.0), "Ctrl+Alt+0", icon="table")
         A("dark", "Dark mode", self.toggle_dark, icon="settings", checkable=True)
         self.actions["dark"].blockSignals(True)
         self.actions["dark"].setChecked(self.settings.value("theme", "light") == "dark")
@@ -1199,11 +1203,20 @@ class MainWindow(QMainWindow):
         A("cf_manage", "Manage rules…", self.cf_manage, icon="palette")
         A("cf_clear_sel", "Clear rules from selected columns", self.cf_clear_selected, icon="eraser")
         A("cf_clear_all", "Clear rules from the whole sheet", self.cf_clear_all, icon="eraser")
-        A("freeze_first", "Freeze first column", lambda: self.freeze(1), icon="snowflake")
+        A("freeze_panes", "Freeze panes (rows above and columns left of the selected cell)", lambda: self.freeze_panes("both"), icon="snowflake")
+        A("freeze_top", "Freeze top row", lambda: self.freeze_panes("top"), icon="snowflake")
+        A("freeze_first", "Freeze first column", lambda: self.freeze_panes("first"), icon="snowflake")
         A("freeze_here", "Freeze columns up to the selection", lambda: self.freeze(None), icon="snowflake")
-        A("unfreeze", "Unfreeze columns", lambda: self.freeze(0), icon="snowflake")
-        A("hide_cols", "Hide columns", self.hide_columns, icon="eye-off")
-        A("unhide_cols", "Unhide columns", self.unhide_columns, icon="eye")
+        A("unfreeze", "Unfreeze panes", lambda: self.freeze_panes("none"), icon="snowflake")
+        A("hide_cols", "Hide columns", self.hide_columns, "Ctrl+0", icon="eye-off")
+        A("unhide_cols", "Unhide columns", self.unhide_columns, "Ctrl+Shift+0", icon="eye")
+        QShortcut(QKeySequence("F5"), self, activated=self.goto_dialog)
+        QShortcut(QKeySequence("Shift+F11"), self, activated=self.new_sheet)
+        QShortcut(QKeySequence("Ctrl+PgDown"), self, activated=lambda: self.step_sheet(1))
+        QShortcut(QKeySequence("Ctrl+PgUp"), self, activated=lambda: self.step_sheet(-1))
+        QShortcut(QKeySequence("Ctrl++"), self, activated=self.insert_row)
+        QShortcut(QKeySequence("Ctrl+F4"), self, activated=lambda: self.close_tab(self.tabs.currentIndex()))
+        QShortcut(QKeySequence("Ctrl+Alt+V"), self, activated=lambda: self.paste(values_only=True))
         self._default_shortcuts = {k: act.shortcut().toString() for k, act in self.actions.items()}
         self.apply_custom_shortcuts()
         self.format_menu = QMenu(tr("Number format"), self)
@@ -1250,7 +1263,7 @@ class MainWindow(QMainWindow):
         for k in ("dup_highlight", "dup_show", "remove_dups"):
             self.dup_menu.addAction(a[k])
         self.freeze_menu = QMenu(tr("Freeze"), self)
-        for k in ("freeze_here", "freeze_first", "unfreeze"):
+        for k in ("freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze"):
             self.freeze_menu.addAction(a[k])
         self.getdata_menu = QMenu(tr("Get data"), self)
         for k in ("gd_csv", "gd_excel", "gd_folder", "gd_json", "gd_parquet", None, "gd_sqlite", "gd_odbc", None,
@@ -1384,7 +1397,7 @@ class MainWindow(QMainWindow):
         fz = QAction(ui_icon("snowflake", 32), tr("Freeze"), self)
         fz.triggered.connect(lambda: self.freeze_menu.exec(QCursor.pos()))
         self._icons_extra.append((fz, "snowflake"))
-        g.large(fz, self.freeze_menu, text=tr("Freeze\ncolumns"))
+        g.large(fz, self.freeze_menu, text=tr("Freeze\npanes"))
         g.small(a["hide_cols"]); g.small(a["unhide_cols"]); g.end_column()
         g = p.group(tr("Appearance"))
         self.dark_btn = g.large(a["dark"])
@@ -1535,7 +1548,8 @@ class MainWindow(QMainWindow):
         i = self.tabs.indexOf(sheet)
         if i >= 0:
             self.tabs.setTabText(i, ("● " if sheet.doc.dirty else "") + sheet.doc.title)
-            self.tabs.setTabToolTip(i, sheet.doc.path or sheet.doc.title)
+            full = sheet.doc.path or getattr(sheet.doc, "source", None) or ""
+            self.tabs.setTabToolTip(i, (f"{sheet.doc.title}\n{full}" if full else sheet.doc.title))
 
     def add_doc(self, doc):
         sheet = SheetWidget(self, doc)
@@ -1556,7 +1570,7 @@ class MainWindow(QMainWindow):
                     "move_right", "insert_row", "delete_rows", "autofit", "chart", "recalc", "recipe_show",
                     "recipe_apply", "fmt_general", "fmt_number", "fmt_integer", "fmt_eur", "fmt_usd",
                     "fmt_percent", "fmt_sci", "dec_more", "dec_less", "cf_manage", "cf_clear_sel",
-                    "cf_clear_all", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
+                    "cf_clear_all", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
                     "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
                     "dup_show", "compare", "sql", "pivot")
@@ -1586,9 +1600,14 @@ class MainWindow(QMainWindow):
         s = self.sheet()
         if not s:
             self.lbl_info.setText(tr("Open a CSV file (Ctrl+O) or drop it on the window."))
+            self.lbl_file.setText("")
             self.setWindowTitle(APP_NAME)
             return
         d = s.doc
+        full = d.path or getattr(d, "source", None) or getattr(d, "project_path", None) or ""
+        fname = os.path.basename(full) if full else ""
+        self.lbl_file.setText(f"📄 {fname}  ·" if fname else "")
+        self.lbl_file.setToolTip(full)
         if d.view_idx is not None and d.filter_text:
             txt = tr(f"{d.n_rows:,} rows (filtered from {d.total_rows:,}) × {d.n_cols:,} columns")
         else:
@@ -1604,7 +1623,10 @@ class MainWindow(QMainWindow):
         elif d.overlay:
             txt += f"   ·  {len(d.overlay):,} {tr('pending edits')}"
         self.lbl_info.setText(txt)
-        self.setWindowTitle(f"{d.title} – {APP_NAME}")
+        if fname and fname.lower() != d.title.lower() and fname not in d.title:
+            self.setWindowTitle(f"{fname} – {d.title} – {APP_NAME}")
+        else:
+            self.setWindowTitle(f"{d.title} – {APP_NAME}")
 
     # ---- formula bar / navigation
     def formula_bar_editing(self):
@@ -1728,18 +1750,27 @@ class MainWindow(QMainWindow):
             r2 = max(0, min(int(m.group(4)) - 1 if m.group(4) else row, s.doc.n_rows - 1))
             s.grid.set_selection((row, col), (r2, c2))
         elif m.group(1) and not m.group(2):
-            s.grid.set_selection((s.grid.top, col), None, mode="cols")
+            s.grid.set_selection((s.grid.stop, col), None, mode="cols")
         else:
             s.goto(row, col)
         s.grid.setFocus()
 
     def goto_dialog(self):
+        """F5 / Ctrl+G, like Excel's Go To: a cell (C1500), a range (A1:C20), a row number or a column letter."""
         s = self.sheet()
         if s:
-            n, ok = QInputDialog.getInt(self, tr("Go to row"), tr(f"Row (1 – {s.doc.n_rows:,}):"), 1, 1,
-                                        max(1, s.doc.n_rows))
-            if ok:
-                s.goto(n - 1, (s.current_abs() or (0, 0))[1])
+            t, ok = QInputDialog.getText(self, tr("Go to"), tr("Reference (C1500, A1:C20, 250000 or F):"))
+            if ok and t.strip():
+                self.name_box.setText(t.strip())
+                self.goto_from_box()
+
+    def step_sheet(self, d):
+        n = self.tabs.count()
+        if n > 1:
+            self.tabs.setCurrentIndex((self.tabs.currentIndex() + d) % n)
+            s = self.sheet()
+            if s:
+                s.grid.setFocus()
 
     def on_selection_changed(self):
         self._stats_timer.start()
@@ -2382,6 +2413,33 @@ class MainWindow(QMainWindow):
         if d.exec():
             self._set_rules(s, d.rules)
 
+    def freeze_panes(self, how):
+        """Excel's Freeze Panes: rows above and columns left of the selected cell stay while you scroll."""
+        s = self.sheet()
+        if not s:
+            return
+        g = s.grid
+        r, c = g.active if how == "both" else (0, 0)
+        g.verticalScrollBar().setValue(0)
+        g.horizontalScrollBar().setValue(0)
+        if how == "none":
+            g.frozen_rows = g.frozen_cols = 0
+        elif how == "top":
+            g.frozen_rows, g.frozen_cols = 1, 0
+        elif how == "first":
+            g.frozen_cols, g.frozen_rows = 1, 0
+        else:
+            g.frozen_rows = r
+            g.frozen_cols = max(0, min(c, s.doc.n_cols - 1))
+        g.frozen_rows = max(0, min(g.frozen_rows, max(0, s.doc.n_rows - 1)))
+        g.invalidate()
+        msg = []
+        if g.frozen_rows:
+            msg.append(tr(f"rows 1 to {g.frozen_rows}"))
+        if g.frozen_cols:
+            msg.append(tr(f"columns A to {col_letter(g.frozen_cols - 1)}"))
+        self.statusBar().showMessage(tr("Frozen: ") + " and ".join(msg) if msg else tr("Panes unfrozen."), 5000)
+
     def freeze(self, n):
         s = self.sheet()
         if not s:
@@ -2707,6 +2765,7 @@ class MainWindow(QMainWindow):
         g.formats = dict(state.get("formats") or {})
         sh.doc.col_formats = dict(g.formats)
         g.frozen_cols = int(state.get("frozen_cols") or 0)
+        g.frozen_rows = int(state.get("frozen_rows") or 0)
         g.hidden = set(state.get("hidden") or [])
         g.summary = dict(state.get("summary") or {})
         sh.doc.cond_formats = list(state.get("cond") or [])
@@ -2891,7 +2950,7 @@ class MainWindow(QMainWindow):
         g = sheet.grid
         if not self.autofilter:
             self.actions["filter"].setChecked(True)
-        g.ensure_visible(g.top, c)
+        g.ensure_visible(g.stop, c)
         x0 = g.rhw + g.cum[c] - g.hx
         pop = FilterPopup(self, sheet, c)
         pop.adjustSize()

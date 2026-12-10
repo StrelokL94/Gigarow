@@ -34,7 +34,7 @@ def sheet_state(sheet) -> dict:
     g = sheet.grid
     return {"widths": dict(g.colw), "formats": dict(g.formats), "zoom": g.zoom,
             "cond": list(getattr(sheet.doc, "cond_formats", []) or []),
-            "frozen_cols": getattr(g, "frozen_cols", 0), "hidden": sorted(getattr(g, "hidden", set()) or []),
+            "frozen_cols": getattr(g, "frozen_cols", 0), "frozen_rows": getattr(g, "frozen_rows", 0), "hidden": sorted(getattr(g, "hidden", set()) or []),
             "summary": dict(getattr(g, "summary", {}) or {})}
 
 

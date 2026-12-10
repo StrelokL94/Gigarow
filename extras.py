@@ -284,7 +284,7 @@ def print_sheet(parent, doc, grid, rows_limit, landscape):
 
 # ================================================================== keyboard shortcuts
 GRID_KEYS = [
-    ("Arrows / Shift+arrows", "Move / extend the selection"), ("Ctrl+arrows", "Jump to the first / last row or column"),
+    ("Arrows / Shift+arrows", "Move / extend the selection"), ("Ctrl+arrows", "Jump to the edge of the data (like Excel)"), ("Ctrl+Shift+arrows", "Select up to the edge of the data"),
     ("Ctrl+Home / Ctrl+End", "First / last cell"), ("PageUp / PageDown", "One screen up / down"),
     ("Enter / Tab", "Confirm and move down / right"), ("F2", "Edit the cell"), ("F4", "Toggle $ in a reference"),
     ("Ctrl+Enter", "Put the entry in every selected cell"), ("Esc", "Cancel the entry"),
@@ -292,6 +292,10 @@ GRID_KEYS = [
     ("Ctrl+A", "Select all"), ("Ctrl+wheel", "Zoom"), ("Shift+wheel", "Scroll sideways"),
     ("Drag the fill handle", "Fill formulas or a series"), ("Double-click the fill handle", "Fill to the last row"),
     ("Drag a selected header", "Move columns"),
+    ("F5 / Ctrl+G", "Go to a cell, range, row or column"), ("F12", "Save as"), ("Ctrl+PgUp / Ctrl+PgDn", "Previous / next sheet"),
+    ("Shift+F11", "New sheet"), ("Ctrl+;", "Insert today's date"), ("Ctrl+Shift+:", "Insert the current time"),
+    ("Ctrl+0 / Ctrl+Shift+0", "Hide / unhide columns"), ("Ctrl+Shift+Space", "Select all"),
+    ("Ctrl+Backspace", "Scroll to the active cell"), ("Ctrl+Alt+V", "Paste values only"),
 ]
 
 
