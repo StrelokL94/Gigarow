@@ -1,6 +1,6 @@
 ; Inno Setup script – build with:  iscc packaging\installer.iss   (after PyInstaller)
 #define AppName "Gigarow"
-#define AppVersion "1.2.5"
+#define AppVersion "1.2.6"
 #define Publisher "Gigarow contributors"
 #define AppURL "https://github.com/StrelokL94/Gigarow"
 

@@ -8,6 +8,7 @@ import os
 import re
 import sys
 import time
+import cellstyle
 
 import datetime as _dt
 import json
@@ -17,14 +18,14 @@ import urllib.request
 import polars as pl
 from PySide6.QtCore import (QObject, QPoint, QRunnable, QSettings, QSize, Qt,
                             QThreadPool, QTimer, QUrl, Signal)
-from PySide6.QtGui import QAction, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QStackedWidget,
                                QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
                                QProgressDialog, QPushButton,
                                QTableWidget, QTabWidget, QTextEdit, QToolButton,
-                               QVBoxLayout, QWidget)
+                               QVBoxLayout, QWidget, QWidgetAction)
 
 from engine import (AGG_FUNCS, JOIN_HOWS, ROWS_COL, TYPE_CHOICES, Document, LoadOptions, fmt_value,
                     is_numeric, peek_columns)
@@ -179,7 +180,7 @@ class SheetWidget(QWidget):
         a = self.main.actions
         for key in ("cut", "copy", "paste", None, "sort_asc", "sort_desc", None, "filter_col", "clear_filter", None,
                     "insert_col", "new_formula", "rename_col", "change_type", "materialize", "delete_col", None,
-                    "move_left", "move_right", "autofit", None, "hide_cols", "unhide_cols", "freeze_here", "unfreeze",
+                    "move_left", "move_right", "autofit", None, "hide_cols", "unhide_cols", "table_format", "table_name", "table_banded", "table_remove", "hide_rows", "unhide_rows", "unhide_all_rows", "freeze_here", "unfreeze",
                     None, "col_stats", "remove_dups"):
             m.addSeparator() if key is None else m.addAction(a[key])
         m.addSeparator()
@@ -754,8 +755,6 @@ class SettingsDialog(QDialog):
         clear.clicked.connect(self.clear_cache)
         self.updates = QCheckBox("Check for updates once a day")
         self.updates.setChecked(st.value("check_updates", "true") != "false")
-        self.reopen = QCheckBox("Reopen the files that were open when I closed the program")
-        self.reopen.setChecked(st.value("reopen", "true") != "false")
         form.addRow("Language:", self.lang)
         form.addRow("Theme:", self.theme)
         form.addRow("CPU threads:", self.threads)
@@ -766,7 +765,6 @@ class SettingsDialog(QDialog):
         row.addWidget(clear)
         form.addRow("", row)
         form.addRow(self.updates)
-        form.addRow(self.reopen)
         form.addRow(QLabel("Language, CPU threads and cache folder apply after restarting the program."))
         form.addRow(_buttons(self, "Save"))
         self.update_cache_info()
@@ -807,7 +805,6 @@ class SettingsDialog(QDialog):
         st.setValue("large_threshold_gb", [0, 1, 2, 5][self.large.currentIndex()])
         st.setValue("cache_dir", self.cache.text().strip())
         st.setValue("check_updates", "true" if self.updates.isChecked() else "false")
-        st.setValue("reopen", "true" if self.reopen.isChecked() else "false")
         apply_theme(QApplication.instance(), st.value("theme"))
         super().accept()
 
@@ -1017,6 +1014,12 @@ class MainWindow(QMainWindow):
         self._flash_timer.timeout.connect(self.update_status)
         sb.addWidget(self.lbl_mode)
         sb.addWidget(self.lbl_file)
+        self.lbl_open = QLabel()
+        self.lbl_open.setStyleSheet("color: #1a7f37; font-weight: 600;")
+        self._open_timer = QTimer(self)
+        self._open_timer.setSingleShot(True)
+        self._open_timer.timeout.connect(lambda: self.lbl_open.setText(""))
+        sb.addWidget(self.lbl_open)
         sb.addWidget(self.lbl_info, 1)
         sb.addPermanentWidget(self.lbl_sel)
         sb.addPermanentWidget(self.lbl_cpu)
@@ -1032,6 +1035,11 @@ class MainWindow(QMainWindow):
         import formula as _formula
         _formula.SHEET_LOOKUP = self.find_sheet_doc
         _formula.SHEET_NAMES = lambda: [self.tabs.widget(i).doc.title for i in range(self.tabs.count())]
+        self._xsheet_tokens = {}
+        self._xsheet_timer = QTimer(self)
+        self._xsheet_timer.setInterval(1200)
+        self._xsheet_timer.timeout.connect(self._check_cross_sheet)
+        self._xsheet_timer.start()
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self.autosave)
         self._autosave_timer.start(4 * 60 * 1000)
@@ -1203,11 +1211,30 @@ class MainWindow(QMainWindow):
         A("cf_manage", "Manage rules…", self.cf_manage, icon="palette")
         A("cf_clear_sel", "Clear rules from selected columns", self.cf_clear_selected, icon="eraser")
         A("cf_clear_all", "Clear rules from the whole sheet", self.cf_clear_all, icon="eraser")
+        A("validation", "Data validation…", self.validation_dialog, icon="list-checks")
+        A("customize_ribbon", "Customize the ribbon…", self.customize_ribbon, icon="settings")
+        A("table_format", "Format as table", lambda: self.format_table(None), "Ctrl+T", icon="table")
+        A("table_name", "Table name…", self.table_rename, icon="table-properties")
+        A("table_banded", "Banded rows", self.table_toggle_banded, icon="rows-3")
+        A("table_remove", "Remove table", self.table_remove, icon="eraser")
+        A("flash_fill", "Flash Fill", self.flash_fill, "Ctrl+E", icon="wand-sparkles")
+        A("fmt_bold", "Bold", lambda: self.toggle_font("bold"), "Ctrl+B", icon="bold")
+        A("fmt_italic", "Italic", lambda: self.toggle_font("italic"), "Ctrl+I", icon="italic")
+        A("fmt_underline", "Underline", lambda: self.toggle_font("underline"), "Ctrl+U", icon="underline")
+        A("fmt_left", "Align left", lambda: self.set_align("left"), icon="align-left")
+        A("fmt_center", "Center", lambda: self.set_align("center"), icon="align-center")
+        A("fmt_right", "Align right", lambda: self.set_align("right"), icon="align-right")
+        A("fmt_fg", "Text colour", lambda: self.pick_color("fg"), icon="baseline")
+        A("fmt_bg", "Fill colour", lambda: self.pick_color("bg"), icon="paint-bucket")
+        A("fmt_clear", "Clear formatting", self.clear_formatting, icon="eraser")
         A("freeze_panes", "Freeze panes (rows above and columns left of the selected cell)", lambda: self.freeze_panes("both"), icon="snowflake")
         A("freeze_top", "Freeze top row", lambda: self.freeze_panes("top"), icon="snowflake")
         A("freeze_first", "Freeze first column", lambda: self.freeze_panes("first"), icon="snowflake")
         A("freeze_here", "Freeze columns up to the selection", lambda: self.freeze(None), icon="snowflake")
         A("unfreeze", "Unfreeze panes", lambda: self.freeze_panes("none"), icon="snowflake")
+        A("hide_rows", "Hide rows", self.hide_rows, "Ctrl+9", icon="eye-off")
+        A("unhide_rows", "Unhide rows", self.unhide_rows, "Ctrl+Shift+9", icon="eye")
+        A("unhide_all_rows", "Unhide all rows", self.unhide_all_rows, icon="eye")
         A("hide_cols", "Hide columns", self.hide_columns, "Ctrl+0", icon="eye-off")
         A("unhide_cols", "Unhide columns", self.unhide_columns, "Ctrl+Shift+0", icon="eye")
         QShortcut(QKeySequence("F5"), self, activated=self.goto_dialog)
@@ -1229,7 +1256,7 @@ class MainWindow(QMainWindow):
         fm = QMenu(self)
         fm.setObjectName("FileMenu")
         for k in ("new", "open", "open_opts", "recent", None, "save", "save_as", "save_project", "export_view", "pdf",
-                  None, "recipe_show", "recipe_apply", "schedule", None, "settings", "shortcuts", None,
+                  None, "recipe_show", "recipe_apply", "schedule", None, "settings", "customize_ribbon", "shortcuts", None,
                   "close_tab", "quit"):
             if k == "recent":
                 self.recent_menu = fm.addMenu(tr("Open recent"))
@@ -1288,6 +1315,12 @@ class MainWindow(QMainWindow):
         g = p.group(tr("Clipboard"))
         g.large(a["paste"])
         g.small(a["cut"]); g.small(a["copy"]); g.small(a["paste_values"]); g.end_column()
+        g = p.group(tr("Font"))
+        g.small(a["fmt_bold"], text=tr("Bold")); g.small(a["fmt_italic"], text=tr("Italic")); g.small(a["fmt_underline"], text=tr("Underline")); g.end_column()
+        self.fg_menu = self._color_menu("fg")
+        self.bg_menu = self._color_menu("bg")
+        g.small(a["fmt_fg"], self.fg_menu, text=tr("Text colour")); g.small(a["fmt_bg"], self.bg_menu, text=tr("Fill colour")); g.small(a["fmt_clear"], text=tr("Clear format")); g.end_column()
+        g.small(a["fmt_left"], text=tr("Left")); g.small(a["fmt_center"], text=tr("Center")); g.small(a["fmt_right"], text=tr("Right")); g.end_column()
         g = p.group(tr("Number"))
         self.fmt_btn = g.large(a["fmt_number"], self.format_menu, text=tr("Format"))
         g.small(a["fmt_eur"], text=tr("Currency")); g.small(a["fmt_percent"], text=tr("Percent")); g.small(a["fmt_general"], text=tr("General")); g.end_column()
@@ -1321,6 +1354,11 @@ class MainWindow(QMainWindow):
         g.small(a["insert_col"], text=tr("Insert column")); g.small(a["move_left"], text=tr("Move left")); g.small(a["move_right"], text=tr("Move right")); g.end_column()
         g = p.group(tr("Rows"))
         g.large(a["insert_row"])
+        self.table_menu = QMenu(self)
+        self.table_menu.aboutToShow.connect(self._fill_table_menu)
+        g = p.group(tr("Tables"))
+        g.large(a["table_format"], self.table_menu, text=tr("Format as\ntable"))
+        g.small(a["table_name"], text=tr("Table name")); g.small(a["table_banded"], text=tr("Banded rows")); g.small(a["table_remove"], text=tr("Remove table")); g.end_column()
         g = p.group(tr("Analysis"))
         g.large(a["pivot"]); g.large(a["chart"]); g.large(a["group"], text=tr("Group\nby"))
         g = p.group(tr("Sheets"))
@@ -1374,7 +1412,7 @@ class MainWindow(QMainWindow):
         g = p.group(tr("Sort & Filter"))
         g.large(a["sort"]); g.large(a["filter"])
         g.small(a["sort_asc"]); g.small(a["sort_desc"]); g.small(a["clear_filter"]); g.end_column()
-        g.small(a["adv_filter"]); g.end_column()
+        g.small(a["adv_filter"]); g.small(a["validation"], text=tr("Validation")); g.small(a["flash_fill"]); g.end_column()
         g = p.group(tr("Data tools"))
         g.large(a["profile"], text=tr("Column\nprofile"))
         g.large(a["summary_row"], text=tr("Summary\nrow"))
@@ -1399,6 +1437,7 @@ class MainWindow(QMainWindow):
         self._icons_extra.append((fz, "snowflake"))
         g.large(fz, self.freeze_menu, text=tr("Freeze\npanes"))
         g.small(a["hide_cols"]); g.small(a["unhide_cols"]); g.end_column()
+        g.small(a["hide_rows"]); g.small(a["unhide_rows"]); g.end_column()
         g = p.group(tr("Appearance"))
         self.dark_btn = g.large(a["dark"])
         g = p.group(tr("Options"))
@@ -1412,6 +1451,12 @@ class MainWindow(QMainWindow):
         g.large(a["feedback"], text=tr("Send\nfeedback"))
         g.small(a["updates"]); g.small(a["logs"]); g.small(a["notices"]); g.end_column()
         g.large(a["about"])
+        self._builtin_names = ["Home", "Insert", "Formulas", "Data", "View", "Help"]
+        self._builtin_tabs = self.ribbon.bar.count()
+        self.ribbon.bar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.ribbon.bar.customContextMenuRequested.connect(self._ribbon_menu)
+        import ribbon_custom
+        ribbon_custom.apply(self)
         self.setMenuWidget(self.ribbon)
 
     def _function_menus(self):
@@ -1570,7 +1615,7 @@ class MainWindow(QMainWindow):
                     "move_right", "insert_row", "delete_rows", "autofit", "chart", "recalc", "recipe_show",
                     "recipe_apply", "fmt_general", "fmt_number", "fmt_integer", "fmt_eur", "fmt_usd",
                     "fmt_percent", "fmt_sci", "dec_more", "dec_less", "cf_manage", "cf_clear_sel",
-                    "cf_clear_all", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
+                    "cf_clear_all", "validation", "flash_fill", "fmt_bold", "fmt_italic", "fmt_underline", "fmt_left", "fmt_center", "fmt_right", "fmt_fg", "fmt_bg", "fmt_clear", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
                     "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
                     "dup_show", "compare", "sql", "pivot")
@@ -1805,24 +1850,25 @@ class MainWindow(QMainWindow):
                 self.pool.start(job)
             return
         self._stats_token = None
-        r0, c0, r1, c1 = s.block()
-        h, w = r1 - r0 + 1, c1 - c0 + 1
-        if h * w < 2:
+        blocks = [b for b, _m in getattr(s.grid, "extra", [])] + [s.block()]
+        sizes = [(b[2] - b[0] + 1) * (b[3] - b[1] + 1) for b in blocks]
+        if sum(sizes) < 2:
             self.lbl_sel.setText("")
             return
-        if h > 50_000 or h * w > 500_000:
-            self.lbl_sel.setText(f"{tr('Count')}: {h * w:,} {tr('cells')}")
+        if sum(sizes) > 500_000 or any(b[2] - b[0] + 1 > 50_000 for b in blocks):
+            self.lbl_sel.setText(f"{tr('Count')}: {sum(sizes):,} {tr('cells')}")
             return
-        rows, _, _ = s.doc.get_block(r0, h)
         nums, count = [], 0
-        for row in rows:
-            for v in row[c0:c1 + 1]:
-                if v != "":
-                    count += 1
-                    try:
-                        nums.append(float(v.replace(",", "")))
-                    except ValueError:
-                        pass
+        for r0, c0, r1, c1 in blocks:
+            rows, _, _ = s.doc.get_block(r0, r1 - r0 + 1)
+            for row in rows:
+                for v in row[c0:c1 + 1]:
+                    if v != "":
+                        count += 1
+                        try:
+                            nums.append(float(v.replace(",", "")))
+                        except ValueError:
+                            pass
         txt = tr(f"Count: {count:,}")
         if nums:
             txt = f"{tr('Average')}: {fmt_value(sum(nums) / len(nums))}    " + txt + \
@@ -1830,7 +1876,36 @@ class MainWindow(QMainWindow):
         self.lbl_sel.setText(txt)
 
     # ---- editing
+    def validation_dialog(self):
+        s = self.sheet()
+        if not s:
+            return
+        import validation
+        from validation_ui import ValidationDialog
+        cols = [s.doc.columns[c] for c in s.selected_columns()]
+        dlg = ValidationDialog(self, s.doc, cols)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        try:
+            rule = dlg.rule()
+        except ValueError as e:
+            return self.error(str(e))
+        rs = validation.rules(s.doc)
+        for c in cols:
+            if rule is None:
+                rs.pop(c, None)
+            else:
+                rs[c] = dict(rule)
+        s.grid.viewport().update()
+        self.statusBar().showMessage(tr("Data validation set for ") + ", ".join(cols) if rule else tr("Data validation removed."), 4000)
+
     def edit_cells(self, sheet, items):
+        import validation
+        msg = validation.first_error(sheet.doc, items)
+        if msg:
+            self.error(msg)
+            sheet.full_refresh()
+            return
         try:
             need = sheet.doc.set_cells(items)
         except Exception as e:  # noqa: BLE001
@@ -1889,7 +1964,13 @@ class MainWindow(QMainWindow):
             return
         r0, c0, r1, c1 = s.block()
         n = (r1 - r0 + 1) * (c1 - c0 + 1)
-        if n <= 5000:
+        extra = [b for b, m in getattr(s.grid, "extra", []) if m == "cells"]
+        if extra and n + sum((b[2] - b[0] + 1) * (b[3] - b[1] + 1) for b in extra) <= 5000:
+            cols = s.doc.columns
+            items = [(p, cols[c], "") for (a0, b0, a1, b1) in extra + [(r0, c0, r1, c1)]
+                     for p in range(a0, a1 + 1) for c in range(b0, b1 + 1)]
+            self.edit_cells(s, items)
+        elif n <= 5000:
             cols = s.doc.columns
             items = [(p, cols[c], "") for p in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
             self.edit_cells(s, items)
@@ -1905,7 +1986,225 @@ class MainWindow(QMainWindow):
             return
         n = (dst[2] - dst[0] + 1) * (dst[3] - dst[1] + 1)
         self.statusBar().showMessage(tr(f"Filling {n:,} cells…"), 3000)
-        self._fill_task("Filling…", s, lambda: fill.fill(s.doc, src, dst), dst)
+        import validation
+
+        def job():
+            doc = s.doc
+            fill.fill(doc, src, dst)
+            msg = validation.first_error_block(doc, dst)
+            if msg:
+                doc.undo()
+                raise ValueError(msg)
+        self._fill_task("Filling…", s, job, dst)
+
+    # ---- customizable ribbon
+    def customize_ribbon(self):
+        import ribbon_custom
+        d = ribbon_custom.CustomizeDialog(self)
+        if d.exec():
+            ribbon_custom.save(self.settings, d.cfg)
+            ribbon_custom.apply(self, d.cfg)
+
+    def _ribbon_menu(self, pos):
+        m = QMenu(self)
+        m.addAction(self.actions["customize_ribbon"])
+        m.addAction(tr("Collapse the ribbon"), lambda: self.ribbon.set_collapsed(not self.ribbon.collapsed))
+        m.exec(self.ribbon.bar.mapToGlobal(pos))
+
+    # ---- tables
+    def _table_names(self, skip=None):
+        return [d.table["name"] for d in (self.tabs.widget(i).doc for i in range(self.tabs.count()))
+                if d is not skip and getattr(d, "table", None)]
+
+    def _ask_open_tables(self, tables):
+        """True = open each Excel table as its own tab, False = open the whole sheets, None = cancel."""
+        names = ", ".join(t["name"] for t in tables[:8]) + (" …" if len(tables) > 8 else "")
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(tr("Excel tables"))
+        box.setText(tr(f"This workbook has {len(tables)} Excel table(s): {names}"))
+        box.setInformativeText(tr("Open each table as its own tab, or open the whole sheets?"))
+        b_tables = box.addButton(tr("Open the tables"), QMessageBox.AcceptRole)
+        b_sheets = box.addButton(tr("Open whole sheets"), QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(b_tables)
+        box.exec()
+        c = box.clickedButton()
+        return True if c is b_tables else False if c is b_sheets else None
+
+    def _fill_table_menu(self):
+        import xltables
+        m = self.table_menu
+        m.clear()
+        s = self.sheet()
+        cur = (getattr(s.doc, "table", None) or {}).get("style") if s else None
+        for label, style, hc, bc in xltables.STYLES:
+            act = m.addAction(ui_icon("table", 16), tr(label), lambda st=style: self.format_table(st))
+            act.setCheckable(True)
+            act.setChecked(style == cur)
+        m.addSeparator()
+        m.addAction(self.actions["table_remove"])
+
+    def format_table(self, style):
+        """Ctrl+T / Format as table. With two or more rows selected (cells) only that range becomes the table: its
+        first row is the header. Otherwise the whole sheet is the table (coloured column headers, banded rows).
+        Saved as a real Excel table in .xlsx."""
+        import xltables
+        s = self.sheet()
+        if not s or not s.doc.n_cols:
+            return
+        doc = s.doc
+        g = s.grid
+        t = getattr(doc, "table", None)
+        reg = None
+        if g.mode == "cells":
+            r0, c0, r1, c1 = s.block()
+            whole = r0 == 0 and r1 >= doc.n_rows - 1 and c0 == 0 and c1 >= doc.n_cols - 1
+            if r1 > r0 and not whole:
+                rids = doc.rids_range(r0, r1).to_list()
+                if len(rids) > 50_000:
+                    return self.error("Select at most 50,000 rows for a table, or select a single cell to make the whole sheet a table.")
+                reg = {"hdr": int(rids[0]), "rid0": int(min(rids)), "rid1": int(max(rids)), "rids": [int(x) for x in rids],
+                       "cols": [doc.columns[c] for c in range(c0, c1 + 1)]}
+        with cellstyle.undoable(doc, styles=False):
+            if t:
+                t = dict(t)
+                t["style"] = style or t.get("style") or xltables.DEFAULT_STYLE
+                if reg is not None or g.mode == "cells":
+                    t["range"] = reg
+            else:
+                name = xltables.clean_name(re.sub(r"\.[A-Za-z0-9]{1,5}$", "", doc.title.split("–")[-1].strip()) or "Table",
+                                           self._table_names(doc))
+                t = xltables.make(name, style)
+                t["range"] = reg
+            doc.table = t
+        self._table_changed(s)
+
+    def _table_changed(self, s):
+        s.grid._page = None
+        s.grid.viewport().update()
+        self.after_change(s)
+
+    def table_rename(self):
+        import xltables
+        s = self.sheet()
+        if not s:
+            return
+        t = getattr(s.doc, "table", None)
+        if not t:
+            self.format_table(None)
+            t = s.doc.table
+        name, ok = QInputDialog.getText(self, tr("Table name"), tr("Table name:"), text=t["name"])
+        name = name.strip()
+        if not ok or name == t["name"]:
+            return
+        bad = xltables.valid_name(name)
+        if not bad and name.lower() in {n.lower() for n in self._table_names(s.doc)}:
+            bad = "Another sheet already has a table with that name."
+        if bad:
+            return self.error(bad)
+        t = dict(t)
+        t["name"] = name
+        with cellstyle.undoable(s.doc, styles=False):
+            s.doc.table = t
+        self._table_changed(s)
+
+    def table_toggle_banded(self):
+        s = self.sheet()
+        t = getattr(s.doc, "table", None) if s else None
+        if not t:
+            return
+        with cellstyle.undoable(s.doc, styles=False):
+            s.doc.table = dict(t, banded=not t.get("banded", True))
+        self._table_changed(s)
+
+    def table_remove(self):
+        s = self.sheet()
+        if s and getattr(s.doc, "table", None):
+            with cellstyle.undoable(s.doc, styles=False):
+                s.doc.table = None
+            self._table_changed(s)
+
+    def _set_hidden_rows(self, s, hidden):
+        import autofilter
+        doc = s.doc
+        cf = dict(autofilter.filters_of(doc))
+        try:
+            cond = autofilter.hidden_condition(hidden)
+        except ValueError as e:
+            return self.error(str(e))
+        if cond:
+            cf[autofilter.HIDDEN] = {"kind": "custom", "cond": cond, "label": "Hidden rows"}
+        else:
+            cf.pop(autofilter.HIDDEN, None)
+        doc.hidden_rows = set(hidden)
+        self.apply_col_filters(s, cf)
+
+    def hide_rows(self):
+        s = self.sheet()
+        if not s or not s.doc.n_rows:
+            return
+        r0, c0, r1, c1 = s.block()
+        if r1 - r0 + 1 >= s.doc.n_rows:
+            return self.error("At least one row must stay visible.")
+        import autofilter
+        autofilter.filters_of(s.doc)
+        hidden = set(getattr(s.doc, "hidden_rows", set())) | set(s.doc.rids_range(r0, r1).to_list())
+        self._set_hidden_rows(s, hidden)
+
+    def unhide_rows(self):
+        s = self.sheet()
+        if not s or not s.doc.n_rows:
+            return
+        import autofilter
+        autofilter.filters_of(s.doc)
+        hidden = set(getattr(s.doc, "hidden_rows", set()))
+        if not hidden:
+            return
+        r0, c0, r1, c1 = s.block()
+        lo, hi = s.doc.rid_at(r0), s.doc.rid_at(r1)
+        if lo > hi:
+            lo, hi = hi, lo
+        if r0 == r1:                         # one row selected: show the hidden rows right next to it
+            a = lo - 1
+            while a in hidden:
+                hidden.discard(a)
+                a -= 1
+            b = lo + 1
+            while b in hidden:
+                hidden.discard(b)
+                b += 1
+        else:
+            hidden = {h for h in hidden if not lo < h < hi}
+        self._set_hidden_rows(s, hidden)
+
+    def unhide_all_rows(self):
+        s = self.sheet()
+        if s and getattr(s.doc, "hidden_rows", None):
+            self._set_hidden_rows(s, set())
+
+    def flash_fill(self):
+        """Ctrl+E: fill the column below the typed examples with the same pattern."""
+        if self.read_only_blocked():
+            return
+        s = self.sheet()
+        if not s or not s.doc.n_rows:
+            return
+        import flashfill
+        r, c = s.grid.active
+        doc = s.doc
+        try:
+            n = flashfill.run(doc, c, r) if not doc.large else None
+        except ValueError as e:
+            return self.error(str(e))
+        except Exception as e:  # noqa: BLE001
+            s.full_refresh()
+            return self.error(str(e).split("\n\nThis error occurred")[0])
+        if doc.large:
+            self._fill_task("Flash Fill…", s, lambda: flashfill.run(doc, c, r), force_task=True)
+            return
+        self.after_change(s)
+        self.statusBar().showMessage(tr(f"Flash Fill: {n:,} cells filled."), 4000)
 
     def fill_down(self):
         s = self.sheet()
@@ -1959,6 +2258,8 @@ class MainWindow(QMainWindow):
         s = self.sheet()
         if not s or not s.doc.n_rows:
             return
+        if s.grid.extra:
+            return self.statusBar().showMessage(tr("This command can't be used on several separate selections."), 5000)
         blk = s.block()
         h, w = blk[2] - blk[0] + 1, blk[3] - blk[1] + 1
         if h * w > 40_000_000:
@@ -2032,6 +2333,11 @@ class MainWindow(QMainWindow):
         if not grow and (top + h > doc.n_rows or left + w > doc.n_cols):
             self.statusBar().showMessage(tr("Clear the filter or sorting to paste past the end of the sheet; "
                                             "the part outside was not pasted."), 8000)
+        import validation
+        msg = validation.first_error_grid(doc, rows if cells is None else
+                                          [[v for v, *_r in line] for line in cells], left)
+        if msg:
+            return self.error(msg)
         if cells is None:                      # plain values (the common case: copied from Excel)
             if h * w <= 5000:
                 try:
@@ -2155,6 +2461,35 @@ class MainWindow(QMainWindow):
         s.doc.col_formats = dict(s.grid.formats)
         s.grid.viewport().update()
 
+    _SHEET_REF = re.compile(r"(?:'([^']+)'|([A-Za-z_\u00C0-\u024F][\w.\u00C0-\u024F]*))!")
+
+    def _check_cross_sheet(self):
+        """When a sheet changes, formula columns on OTHER sheets that read from it are recalculated (like Excel)."""
+        if getattr(self, "_busy", False) or not self.tabs.count():
+            return
+        sheets = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        changed = []
+        for sh in sheets:
+            d = sh.doc
+            tok = (getattr(d, "version", 0), len(getattr(d, "undo_stack", ())), len(getattr(d, "redo_stack", ())),
+                   len(getattr(d, "overlay", {}) or {}))
+            old = self._xsheet_tokens.get(id(d))
+            self._xsheet_tokens[id(d)] = tok
+            if old is not None and old != tok:
+                changed.append(d)
+        if not changed:
+            return
+        for sh in sheets:
+            d2 = sh.doc
+            texts = list((getattr(d2, "formulas", None) or {}).values())
+            texts += [r.get("text", "") for r in (getattr(d2, "regions", None) or [])]
+            if not texts:
+                continue
+            names = {m.group(1) or m.group(2) for t in texts for m in self._SHEET_REF.finditer(t or "")}
+            used = {self.find_sheet_doc(n) for n in names}
+            if any(c in used and c is not d2 for c in changed):
+                self.run_task(tr("Updating formulas…"), d2.recalc, lambda _r, sh=sh: self.after_change(sh))
+
     def find_sheet_doc(self, name):
         """'Sheet name'!A:A in a formula: the open sheet with that tab name (with or without extension; for
         Excel sheets also just the sheet name, e.g. Prices! for the tab 'book.xlsx – Prices')."""
@@ -2164,6 +2499,9 @@ class MainWindow(QMainWindow):
         for d in tabs:
             t = d.title.lower()
             if want in (t, os.path.splitext(t)[0], analysis.table_name(d.title, set())):
+                return d
+        for d in tabs:
+            if (getattr(d, "table", None) or {}).get("name", "").lower() == want:
                 return d
         hits = []
         for d in tabs:
@@ -2413,6 +2751,90 @@ class MainWindow(QMainWindow):
         if d.exec():
             self._set_rules(s, d.rules)
 
+    # ---- cell formatting (bold, colours, alignment)
+    def _color_menu(self, key):
+        import cellstyle
+        m = QMenu(self)
+        wid = QWidget()
+        grid = QGridLayout(wid)
+        grid.setContentsMargins(6, 6, 6, 6)
+        grid.setSpacing(3)
+        for i, col in enumerate(cellstyle.PALETTE):
+            b = QToolButton()
+            b.setFixedSize(20, 20)
+            b.setStyleSheet(f"background:{col}; border:1px solid #888;")
+            b.setToolTip(col)
+            b.clicked.connect(lambda _=False, c=col, menu=m: (menu.close(), self.apply_format({key: c})))
+            grid.addWidget(b, i // 12, i % 12)
+        wa = QWidgetAction(m)
+        wa.setDefaultWidget(wid)
+        m.addAction(wa)
+        m.addAction(tr("No colour"), lambda: self.apply_format({key: None}))
+        m.addAction(tr("More colours…"), lambda: self.pick_color(key, dialog=True))
+        return m
+
+    def _format_target(self):
+        s = self.sheet()
+        if not s:
+            return None
+        g = s.grid
+        return s, g.block(), g.mode
+
+    def apply_format(self, changes):
+        import cellstyle
+        t = self._format_target()
+        if not t:
+            return
+        s, blk, mode = t
+        try:
+            with cellstyle.undoable(s.doc):
+                for b, m in getattr(s.grid, "extra", []):
+                    cellstyle.apply(s.doc, b, m, changes)
+                cellstyle.apply(s.doc, blk, mode, changes)
+        except ValueError as e:
+            return self.error(str(e))
+        s.grid._page = None
+        s.grid.viewport().update()
+        self.after_change(s)
+
+    def toggle_font(self, key):
+        import cellstyle
+        t = self._format_target()
+        if not t:
+            return
+        s, blk, mode = t
+        g = s.grid
+        r, c = g.active
+        cur = cellstyle.effective(s.doc, s.doc.rid_at(r), s.doc.columns[c]).get(key) if s.doc.n_rows else None
+        self.apply_format({key: None if cur else True})
+
+    def set_align(self, how):
+        self.apply_format({"align": how})
+
+    def pick_color(self, key, dialog=False):
+        from PySide6.QtWidgets import QColorDialog
+        last = self.__dict__.setdefault("_last_colors", {"fg": "#c00000", "bg": "#ffff00"})
+        if dialog:
+            col = QColorDialog.getColor(QColor(last[key]), self, tr("Colour"))
+            if not col.isValid():
+                return
+            last[key] = col.name()
+        self.apply_format({key: last[key]})
+
+    def clear_formatting(self):
+        import cellstyle
+        t = self._format_target()
+        if not t:
+            return
+        s, blk, mode = t
+        with cellstyle.undoable(s.doc):
+            for b, m in getattr(s.grid, "extra", []):
+                cellstyle.clear(s.doc, b, m)
+            cellstyle.clear(s.doc, blk, mode)
+        s.grid._page = None
+        s.grid.viewport().update()
+        self.after_change(s)
+
     def freeze_panes(self, how):
         """Excel's Freeze Panes: rows above and columns left of the selected cell stay while you scroll."""
         s = self.sheet()
@@ -2527,6 +2949,36 @@ class MainWindow(QMainWindow):
         if is_excel(path):
             self._add_recent(path)
             base = os.path.basename(path)
+            import xltables
+            tables = xltables.find_tables(path)
+            if tables:
+                choice = self._ask_open_tables(tables)
+                if choice is None:
+                    return
+                if choice:
+                    def read_tables():
+                        out = []
+                        for t in tables:
+                            try:
+                                out.append((t, xltables.read_table(path, t)))
+                            except Exception:  # noqa: BLE001
+                                log.exception("table %s", t.get("name"))
+                        return out
+
+                    def tables_opened(items):
+                        items = [(t, df) for t, df in items if df.width > 0]
+                        if not items:
+                            return self.error("The tables of this workbook could not be read.")
+                        for t, df in items:
+                            doc = Document(df, title=f"{base} – {t['name']}")
+                            doc.path = None
+                            doc.source = path
+                            doc.table = xltables.make(t["name"], t.get("style"), t.get("banded", True))
+                            self.add_doc(doc)
+                        if then:
+                            then()
+                    self.run_task(f"Reading {base}…", read_tables, tables_opened)
+                    return
 
             def opened(sheets):
                 if not sheets:
@@ -2547,6 +2999,8 @@ class MainWindow(QMainWindow):
         self._add_recent(path)
         log.info("open %s (%.2f GB, large=%s)", path, size, large)
 
+        t_open = time.time()
+
         def load():
             if large:
                 from largefile import DiskDocument
@@ -2566,6 +3020,15 @@ class MainWindow(QMainWindow):
 
         def done(doc):
             doc.source = path
+            secs = time.time() - t_open
+            if size > 0.02:
+                import largefile
+                how = tr("large-file mode") if large else tr("in memory")
+                msg = tr(f"Opened {os.path.basename(path)} ({size:.1f} GB) in {secs:.0f} s – {how}")
+                log.info(msg)
+                self.lbl_open.setText("⏱ " + msg)
+                self.lbl_open.setToolTip(msg)
+                self._open_timer.start(120_000)
             if preview is not None and self.tabs.indexOf(preview) >= 0:
                 g = preview.grid
                 keep = (g.active, g.top, dict(g.colw))
@@ -2598,7 +3061,7 @@ class MainWindow(QMainWindow):
             avail = psutil.virtual_memory().available / 1e9
         except Exception:  # noqa: BLE001
             avail = 8.0
-        factor = 3.0 if path.lower().endswith((".parquet", ".pq")) else 1.6
+        factor = 3.0 if path.lower().endswith((".parquet", ".pq")) else 3.5
         need = size_gb * factor
         always = float(self.settings.value("large_threshold_gb", 0) or 0)
         if always and size_gb >= always:
@@ -2655,8 +3118,7 @@ class MainWindow(QMainWindow):
         self.settings.setValue("session", json.dumps(items))
 
     def restore_session(self):
-        if self.settings.value("reopen", "true") == "false":
-            return
+        return              # every start is a clean start: files are never reopened automatically
         try:
             items = [it for it in json.loads(self.settings.value("session", "[]") or "[]") if os.path.exists(it["path"])]
         except (ValueError, KeyError, TypeError):
@@ -2766,6 +3228,13 @@ class MainWindow(QMainWindow):
         sh.doc.col_formats = dict(g.formats)
         g.frozen_cols = int(state.get("frozen_cols") or 0)
         g.frozen_rows = int(state.get("frozen_rows") or 0)
+        if state.get("validations"):
+            sh.doc.validations = dict(state["validations"])
+        if state.get("table"):
+            sh.doc.table = dict(state["table"])
+        if state.get("styles"):
+            import cellstyle
+            cellstyle.from_state(sh.doc, state["styles"])
         g.hidden = set(state.get("hidden") or [])
         g.summary = dict(state.get("summary") or {})
         sh.doc.cond_formats = list(state.get("cond") or [])
@@ -2853,9 +3322,23 @@ class MainWindow(QMainWindow):
             w.doc.close()
         except Exception:  # noqa: BLE001
             log.exception("close")
+        self._drop_cache(w.doc)
         w.deleteLater()
         self.update_status()
         self._show_welcome_if_empty()
+
+    def _drop_cache(self, doc):
+        """Large files: delete the converted copy when the file is closed (nothing is kept between sessions)."""
+        sc = getattr(doc, "src_cache", None)
+        if not sc or not getattr(doc, "large", False):
+            return
+        for i in range(self.tabs.count()):
+            o = getattr(self.tabs.widget(i), "doc", None)
+            if o is not doc and getattr(o, "src_cache", None) == sc:
+                return                                  # the same file is still open in another tab
+        from largefile import _remove
+        _remove(sc)
+        _remove(sc + ".json")
 
     def closeEvent(self, e):
         dirty = [self.tabs.widget(i).doc.title for i in range(self.tabs.count()) if self.tabs.widget(i).doc.dirty]
@@ -2863,14 +3346,19 @@ class MainWindow(QMainWindow):
                                           "\n\nExit anyway?") != QMessageBox.Yes:
             e.ignore()
             return
-        self.save_session()
+        self.settings.setValue("session", "[]")
         self._recovery_clean_exit()
         self.settings.setValue("maximized", "true" if self.isMaximized() else "false")
-        for i in range(self.tabs.count()):
+        docs = [self.tabs.widget(i).doc for i in range(self.tabs.count())]
+        for d in docs:
             try:
-                self.tabs.widget(i).doc.close()
+                d.close()
             except Exception:  # noqa: BLE001
                 log.exception("close")
+        from largefile import _remove
+        for sc in {getattr(d, "src_cache", None) for d in docs if getattr(d, "large", False)} - {None}:
+            _remove(sc)
+            _remove(sc + ".json")
         e.accept()
 
     def dragEnterEvent(self, e):

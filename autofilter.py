@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QDialogButtonBo
 from engine import fmt_value, is_numeric
 from i18n import tr
 
+HIDDEN = "__hidden_rows__"     # rows hidden with Ctrl+9
 EXTRA = "__other__"          # a filter that did not come from the column menus (Advanced filter, recipe)
 LIMIT = 10_000
 
@@ -62,7 +63,7 @@ def condition_for(col, spec) -> str | None:
 def compose(col_filters: dict, columns) -> str:
     parts = []
     for c, spec in col_filters.items():
-        if c == EXTRA:
+        if c in (EXTRA, HIDDEN):
             parts.append(spec["cond"])
         elif c in columns:
             cond = condition_for(c, spec)
@@ -78,14 +79,35 @@ def filters_of(doc) -> dict:
     cf = getattr(doc, "col_filters", None)
     if cf is None:
         cf = {}
-    cf = {c: s for c, s in cf.items() if c == EXTRA or c in doc.columns}
+    cf = {c: s for c, s in cf.items() if c in (EXTRA, HIDDEN) or c in doc.columns}
     current = (doc.filter_text or "").strip()
     if current and compose(cf, doc.columns) != current:
         cf = {EXTRA: {"kind": "custom", "cond": current.lstrip("="), "label": "Advanced"}}
     if not current:
         cf = {}
+    if HIDDEN not in cf:
+        doc.hidden_rows = set()
     doc.col_filters = cf
     return cf
+
+
+def hidden_condition(rids) -> str | None:
+    """A filter condition that hides the rows with these ids (ROW() is id + 1); consecutive ids become one range."""
+    ids = sorted(set(int(r) for r in rids))
+    if not ids:
+        return None
+    runs, a, b = [], ids[0], ids[0]
+    for x in ids[1:]:
+        if x == b + 1:
+            b = x
+        else:
+            runs.append((a, b))
+            a = b = x
+    runs.append((a, b))
+    if len(runs) > 3000:
+        raise ValueError("Too many separate hidden rows. Hide fewer scattered rows, or use a filter instead.")
+    parts = [f"ROW()={x + 1}" if x == y else f"AND(ROW()>={x + 1}, ROW()<={y + 1})" for x, y in runs]
+    return "NOT(" + (parts[0] if len(parts) == 1 else f"OR({', '.join(parts)})") + ")"
 
 
 # ------------------------------------------------------------------ data
@@ -181,6 +203,11 @@ class FilterPopup(QFrame):
         self.clear_btn.clicked.connect(self._clear)
         v.addWidget(self.clear_btn)
         label = {"number": "Number filters", "date": "Date filters"}.get(self.kind, "Text filters")
+        self.list_btn = self._row(tr("Filter by a list of values…"), icon("list-filter", 16))
+        self.list_btn.clicked.connect(self._by_list)
+        if self.spec and self.spec.get("kind") == "custom" and self.spec.get("label", "").startswith("List"):
+            self.list_btn.setText(tr("Filter by a list of values…") + "  ✓")
+        v.addWidget(self.list_btn)
         self.cond_btn = self._row(tr(label), icon("funnel", 16))
         self.cond_btn.setMenu(self._cond_menu())
         if self.spec and self.spec.get("kind") == "custom":
@@ -419,6 +446,25 @@ class FilterPopup(QFrame):
         self.close()
         self.main.apply_col_filters(self.sheet, cf)
 
+    def _by_list(self):
+        main, sheet, col = self.main, self.sheet, self.col
+        cf = dict(self.cf)
+        self.close()
+        d = ListFilterDialog(main, col)
+        if d.exec():
+            vals, blanks = d.values()
+            if not vals and not blanks:
+                return
+            r = ref(col)
+            parts = []
+            if vals:
+                parts.append(f"INLISTI({r}, {', '.join(q(v) for v in vals)})")
+            if blanks:
+                parts.append(f"ISBLANK({r})")
+            cond = parts[0] if len(parts) == 1 else f"OR({', '.join(parts)})"
+            cf[col] = {"kind": "custom", "cond": cond, "label": f"List ({len(vals) + (1 if blanks else 0):,} values)"}
+            main.apply_col_filters(sheet, cf)
+
     def _set_custom(self, cond, label):
         cf = dict(self.cf)
         cf[self.col] = {"kind": "custom", "cond": cond, "label": label}
@@ -638,3 +684,53 @@ class Top10Dialog(QDialog):
 
     def values(self):
         return self.which.currentIndex() == 0, self.n.value(), self.unit.currentIndex() == 1
+
+
+class ListFilterDialog(QDialog):
+    """Paste a list of values (one per line, e.g. copied cells from Excel); rows matching any of them are shown."""
+
+    def __init__(self, parent, col):
+        super().__init__(parent)
+        self.setWindowTitle(tr("Filter by a list of values"))
+        self.resize(420, 420)
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel(tr("Paste the values to keep in") + f" “{col}” " + tr("(one per line). Case and spaces at the ends are ignored.")))
+        from PySide6.QtWidgets import QPlainTextEdit, QApplication
+        self.box = QPlainTextEdit()
+        self.box.setPlaceholderText(tr("Paste here (Ctrl+V)"))
+        v.addWidget(self.box, 1)
+        clip = QApplication.clipboard().text()
+        if clip and len(clip) < 2_000_000:
+            self.box.setPlainText(clip.rstrip("\r\n"))
+        self.info = QLabel("")
+        v.addWidget(self.info)
+        bb = QHBoxLayout()
+        bb.addStretch(1)
+        ok, cancel = QPushButton(tr("OK")), QPushButton(tr("Cancel"))
+        ok.setDefault(True)
+        bb.addWidget(ok)
+        bb.addWidget(cancel)
+        v.addLayout(bb)
+        ok.clicked.connect(self.accept)
+        cancel.clicked.connect(self.reject)
+        self.box.textChanged.connect(self._count)
+        self._count()
+
+    def _parse(self):
+        seen, out, blanks = set(), [], False
+        for line in self.box.toPlainText().replace("\r", "").split("\n"):
+            for cell in line.split("\t"):
+                t = cell.strip().strip('"')
+                if not t:
+                    continue
+                if t.lower() not in seen:
+                    seen.add(t.lower())
+                    out.append(t)
+        return out, blanks
+
+    def _count(self):
+        n = len(self._parse()[0])
+        self.info.setText(f"{n:,} " + tr("different values"))
+
+    def values(self):
+        return self._parse()

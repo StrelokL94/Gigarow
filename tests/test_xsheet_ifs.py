@@ -92,3 +92,4 @@ def test_text_numbers_in_other_sheet(sheets):
     assert col(main, "=SUM(Moves![qty])") == [21.5] * 4
 
 
+

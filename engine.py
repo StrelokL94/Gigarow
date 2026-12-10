@@ -11,6 +11,7 @@ formulas, group-by, find, join) is executed by Polars on all CPU cores.
 from __future__ import annotations
 
 import codecs
+import cellstyle
 import io
 import csv
 import datetime as _dt
@@ -203,6 +204,53 @@ def _preview_bytes(path: str, enc: str, limit: int = PREVIEW_BYTES) -> bytes | N
     return text.lstrip("\ufeff").encode("utf-8")
 
 
+def _head_bytes(path, rows, cap=96_000_000):
+    """The first `rows` lines of a file (whole lines only, at most `cap` bytes)."""
+    out, n, size = [], 0, 0
+    with open(path, "rb") as f:
+        while True:
+            line = f.readline(cap)         # a limit, so a file without line breaks cannot fill the memory
+            if not line:
+                break
+            out.append(line)
+            n += 1
+            size += len(line)
+            if n > rows or size > cap:
+                break
+    return b"".join(out)
+
+
+def sample_rows(src, sep=","):
+    """How many rows to sample: more for narrow files, fewer for very wide ones."""
+    try:
+        with open(src, "rb") as f:
+            ncols = max(1, f.readline().count(sep.encode()) + 1)
+    except Exception:  # noqa: BLE001
+        ncols = 50
+    return int(min(200_000, max(20_000, 6_000_000 // ncols))), ncols
+
+
+def fast_schema(src, kw, parse_dates=True, rows=None):
+    """Cheap schema guess: types from the first `rows` lines (fast), date columns found on a tiny sample
+    only (date sniffing is single-threaded and very slow on wide files). Returns None to use normal inference."""
+    base = {k: kw[k] for k in ("separator", "has_header", "encoding", "truncate_ragged_lines", "decimal_comma") if k in kw}
+    if not isinstance(src, str):
+        return None
+    try:
+        if rows is None:
+            rows = sample_rows(src, kw.get("separator", ","))[0]
+        head = _head_bytes(src, rows)
+        sch = dict(pl.read_csv(io.BytesIO(head), infer_schema_length=rows, try_parse_dates=False, **base).schema)
+        if parse_dates and any(t == pl.String for t in sch.values()):
+            small = _head_bytes(src, 300)
+            for c, t in pl.read_csv(io.BytesIO(small), infer_schema_length=300, try_parse_dates=True, **base).schema.items():
+                if t in (pl.Date, pl.Datetime) and sch.get(c) == pl.String:
+                    sch[c] = t
+        return sch
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = None):
     """Read CSV/TSV/Parquet with all cores. Returns (DataFrame, info dict). n_rows: preview only."""
     opts = opts or LoadOptions()
@@ -226,6 +274,12 @@ def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = 
     if opts.decimal_comma and sep != ",":
         kw["decimal_comma"] = True
     src = path
+    if not opts.all_text and not n_rows:
+        _sch = fast_schema(path, kw, opts.parse_dates)
+        if _sch:
+            kw["schema"] = _sch
+            kw["try_parse_dates"] = False
+            kw.pop("infer_schema_length", None)
     if n_rows:
         # Preview: read only the start of the file. Polars decodes non-UTF-8 files completely in memory,
         # which froze the window for minutes on multi-GB files.
@@ -236,9 +290,16 @@ def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = 
     try:
         df = pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **kw)
     except Exception as first_error:  # type guess failed further down the file -> safe text mode
+        if "schema" in kw and sample_rows(path, sep)[1] <= 60:
+            try:  # narrow file: the old full inference is cheap, keeps real types
+                k2 = dict(kw); k2.pop("schema"); k2.update(infer_schema_length=50000, try_parse_dates=opts.parse_dates)
+                return pl.read_csv(path, **k2), info
+            except Exception:  # noqa: BLE001
+                pass
         kw.update(infer_schema=False, try_parse_dates=False)
         kw.pop("infer_schema_length", None)
         kw.pop("decimal_comma", None)
+        kw.pop("schema", None)
         df = pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **kw)
         info["note"] = f"Some columns had mixed types, so everything was loaded as text " \
                        f"(change types with Data ▸ Change type).  Detail: {str(first_error)[:200]}"
@@ -539,11 +600,12 @@ class Document:
     def _state(self):
         return (self.base, dict(self.overlay), dict(self.formulas), dict(self.formula_deps),
                 dict(self.formula_anchor), [dict(r) for r in self.regions],
-                self.filter_text, list(self.sort_spec), self.view_idx)
+                self.filter_text, list(self.sort_spec), self.view_idx, cellstyle.snapshot(self))
 
     def _restore(self, st):
         (self.base, self.overlay, self.formulas, self.formula_deps, self.formula_anchor, self.regions,
-         self.filter_text, self.sort_spec, self.view_idx) = st
+         self.filter_text, self.sort_spec, self.view_idx, styles) = st
+        cellstyle.restore(self, styles)
 
     def _remember(self, st):
         self.undo_stack.append(st)
@@ -1117,6 +1179,10 @@ class Document:
         self._need(old)
         def fn():
             nm = self._check_name(new)
+            import cellstyle
+            cellstyle.rename_column(self, old, nm)
+            import validation
+            validation.rename_column(self, old, nm)
             self.base = self.base.rename({old: nm})
             pat = re.compile(r"\[\s*" + re.escape(old) + r"\s*\]", re.I)
             fix = lambda t: pat.sub(f"[{nm}]", t) if t else t  # noqa: E731
@@ -1591,8 +1657,55 @@ class Document:
             raise FormulaError(f"{total:,} rows would need {total // (EXCEL_MAX_ROWS - 1) + 1} Excel sheets. "
                                "Filter the data first, or save as CSV or Parquet.")
         write_xlsx(path, cols, total, chunk, sheet_base=os.path.splitext(os.path.basename(path))[0][:25] or "Sheet",
-                   formats=getattr(self, "col_formats", None))
+                   formats=getattr(self, "col_formats", None), table=self._xlsx_table(cols, view_only),
+                   **self._xlsx_styles(cols, view_only))
         return total
+
+    def _xlsx_table(self, cols, view_only):
+        """The table to write with the sheet: the whole sheet, or its range when the rows come out in the stored order."""
+        t = getattr(self, "table", None)
+        if not t:
+            return None
+        reg = t.get("range")
+        if not reg:
+            return t
+        try:
+            if view_only or self.view_idx is not None or self.sort_spec:
+                return None
+            rids = reg["rids"] if reg.get("rids") is not None else list(range(reg["rid0"], reg["rid1"] + 1))
+            allr = self.rids_range(0, self.n_rows - 1)
+            p0 = int((allr == reg["hdr"]).arg_max())
+            n = len(rids)
+            if p0 + n > self.n_rows or allr.slice(p0, n).to_list() != list(rids) or n < 2:
+                return None
+            ci = [cols.index(c) for c in reg["cols"] if c in cols]
+            if not ci or ci != list(range(ci[0], ci[0] + len(ci))):
+                return None
+            return dict(t, range=None, xrange={"row": p0, "nrows": n, "c0": ci[0], "c1": ci[-1]})
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _xlsx_styles(self, cols, view_only):
+        """Manual cell formatting for the Excel export: whole columns always, single cells when the rows come out
+        in the order shown on screen."""
+        ks = dict(getattr(self, "col_styles", None) or {})
+        cs = getattr(self, "cell_styles", None) or {}
+        by_pos = {}
+        if cs:
+            try:
+                if self.view_idx is None and not self.sort_spec:
+                    rid_pos = None
+                elif view_only:
+                    rid_pos = {int(r): i for i, r in enumerate(self.rids_range(0, self.n_rows - 1).to_list())}
+                else:
+                    cs = {}
+                for rid, d in cs.items():
+                    pos = rid if (rid_pos is None) else rid_pos.get(rid)
+                    if pos is not None:
+                        by_pos[pos] = {cols.index(c): st for c, st in d.items() if c in cols}
+            except Exception:  # noqa: BLE001
+                by_pos = {}
+        return {"col_styles": ks, "cell_styles": by_pos}
 
     def save(self, path, view_only=False, separator=None, excel_bom=False):
         if path.lower().endswith(".xlsx"):

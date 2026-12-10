@@ -83,7 +83,25 @@ _TOKEN_RE = re.compile(
 )
 
 
+_STRUCT_REF = re.compile(r"(?<![!\w.'])([A-Za-z_][\w.]*)\[([^\[\]]+)\]")
+_STR_LIT = re.compile(r'"(?:[^"]|"")*"')
+
+
+def _structured_refs(text: str) -> str:
+    """Table[Column] (Excel's structured reference) -> Table![Column], the way other tables are already referenced."""
+    if "[" not in text:
+        return text
+    out, last = [], 0
+    for m in _STR_LIT.finditer(text):
+        out.append(_STRUCT_REF.sub(r"\1![\2]", text[last:m.start()]))
+        out.append(m.group(0))
+        last = m.end()
+    out.append(_STRUCT_REF.sub(r"\1![\2]", text[last:]))
+    return "".join(out)
+
+
 def tokenize(text: str):
+    text = _structured_refs(text)
     pos, out = 0, []
     while pos < len(text):
         m = _TOKEN_RE.match(text, pos)
@@ -1103,6 +1121,19 @@ class Compiler:
             vals.append(str(n[1]))
         e = self.c(args[0]).cast(pl.String)
         return e.is_in(pl.Series(vals, dtype=pl.String).implode())
+
+    def f_INLISTI(self, args):
+        """INLISTI(value, "a", "b", ...): like INLIST but ignores case and end spaces, and 1 equals 1.0.
+        Used by the column filter's "list of values" (pasted from Excel)."""
+        if not args:
+            raise FormulaError("INLISTI() needs a value and a list")
+        vals = []
+        for n in args[1:]:
+            if n[0] not in ("str", "num", "bool"):
+                raise FormulaError("INLISTI() takes a value followed by fixed texts or numbers")
+            vals.append(str(n[1]))
+        ser = pl.Series("k", vals, dtype=pl.String).to_frame().select(_lookup_key(pl.col("k"))).to_series()
+        return _lookup_key(self.c(args[0])).is_in(ser.implode())
 
     def f_ISBLANK(self, args):
         e = self.c(args[0])

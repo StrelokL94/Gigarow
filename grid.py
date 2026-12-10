@@ -204,6 +204,7 @@ class GridView(QAbstractScrollArea):
         self.hx = 0
         self.frozen_cols = 0             # first columns that do not scroll (View ▸ Freeze)
         self.frozen_rows = 0             # first rows that do not scroll (Freeze Panes)
+        self.extra = []                  # more selected blocks from Ctrl+click: [((r0, c0, r1, c1), mode)]
         self.summary_on = False          # the summary row under the headers (View ▸ Summary row)
         self.summary: dict[str, str] = {}   # column name -> function key (sum, avg, …)
         self._sum_vals: dict[str, object] = {}
@@ -474,6 +475,37 @@ class GridView(QAbstractScrollArea):
         QThreadPool.globalInstance().start(job)
 
     def _page_styles(self, pg):
+        """Styles of the cells on the page: manual formatting first, conditional-format rules on top."""
+        import cellstyle
+        cfst = self._cf_page_styles(pg)
+        doc = self.doc
+        if not cellstyle.has_styles(doc):
+            return cfst
+        key = (pg[0], len(pg[3]), getattr(doc, "style_ver", 0), id(cfst))
+        cache = getattr(self, "_mstyles", None)
+        if cache is not None and cache[0] == key:
+            return cache[1]
+        merged = cellstyle.page_styles(doc, pg[3])
+        for k, v in cfst.items():
+            merged[k] = {**merged.get(k, {}), **v}
+        self._mstyles = (key, merged)
+        return merged
+
+    def _font_for(self, st):
+        if not st or not (st.get("bold") or st.get("italic") or st.get("underline")):
+            return self.f_cell
+        key = (bool(st.get("bold")), bool(st.get("italic")), bool(st.get("underline")), self.f_cell.pointSizeF())
+        cache = self.__dict__.setdefault("_font_cache", {})
+        f = cache.get(key)
+        if f is None:
+            f = QFont(self.f_cell)
+            f.setBold(key[0])
+            f.setItalic(key[1])
+            f.setUnderline(key[2])
+            cache[key] = f
+        return f
+
+    def _cf_page_styles(self, pg):
         cf = getattr(self, "_cf", None)
         if not cf:
             return {}
@@ -557,9 +589,11 @@ class GridView(QAbstractScrollArea):
         r0, c0, r1, c1 = self.block()
         return r1 - r0 + 1, c1 - c0 + 1
 
-    def set_selection(self, active, ext=None, mode="cells", ensure=True):
+    def set_selection(self, active, ext=None, mode="cells", ensure=True, keep_extra=False):
         if not self.doc.n_cols:
             return
+        if not keep_extra:
+            self.extra = []
         self.active = (self.clamp_row(active[0]), self.clamp_col(active[1]))
         self.ext = (self.clamp_row(ext[0]), self.clamp_col(ext[1])) if ext else self.active
         self.mode = mode
@@ -656,6 +690,23 @@ class GridView(QAbstractScrollArea):
         styles = self._page_styles((top, n, rows, rids, edited, fcells))
         f_bold = QFont(self.f_cell)
         f_bold.setBold(True)
+        tbl = getattr(doc, "table", None)
+        band = hdr_col = None
+        reg = None
+        if tbl:
+            import xltables
+            hdr_col = QColor(xltables.colors(tbl.get("style"))[0])
+            if tbl.get("banded", True):
+                band = QColor(xltables.colors(tbl.get("style"))[1])
+            reg = tbl.get("range")
+            if reg:
+                reg_cols = {cols.index(n) for n in reg["cols"] if n in cols}
+                reg_rids = None
+                if reg.get("rids") is not None:
+                    cache = getattr(self, "_reg_cache", None)
+                    if cache is None or cache[0] is not reg:
+                        cache = self._reg_cache = (reg, frozenset(reg["rids"]))
+                    reg_rids = cache[1]
 
         # --- cells
         p.save()
@@ -673,10 +724,25 @@ class GridView(QAbstractScrollArea):
                         continue
                     x = self.xpos(c)
                     st = styles.get((i, c))
+                    in_hdr = False
+                    if tbl and (reg is None or c in reg_cols):
+                        rid_i = rids[i] if i < len(rids) else -1
+                        if reg is None:
+                            in_tbl, odd = True, self.pos_of_slot(i) % 2 == 1
+                        else:
+                            in_tbl = (rid_i in reg_rids) if reg_rids is not None else (reg["rid0"] <= rid_i <= reg["rid1"])
+                            in_hdr = in_tbl and rid_i == reg["hdr"]
+                            odd = (self.pos_of_slot(i) - 0) % 2 == 1
+                        if in_hdr:
+                            p.fillRect(x, y, w, self.rh, hdr_col)
+                        elif in_tbl and band is not None and odd:
+                            p.fillRect(x, y, w, self.rh, band)
                     if (i, c) in edited:
                         p.fillRect(x, y, w, self.rh, ebg)
                     elif cols[c] in fcols or (i, c) in fcells:
                         p.fillRect(x, y, w, self.rh, fbg)
+                    if in_hdr:
+                        st = dict(st or {}, fg="#ffffff", bold=True)
                     if st:
                         if st.get("bg"):
                             p.fillRect(x, y, w, self.rh, QColor(st["bg"]))
@@ -693,14 +759,17 @@ class GridView(QAbstractScrollArea):
                         txt = format_number(txt, fmt)
                     is_err = txt.startswith("#") and txt.endswith(("!", "?", "A")) and len(txt) < 9
                     right = numeric[c] or (fmt is not None and _NUM.match(row[c] or "") is not None)
+                    al = st.get("align") if st else None
                     p.setPen(err if is_err else (QColor(st["fg"]) if st and st.get("fg") else tc))
-                    p.setFont(f_bold if st and st.get("bold") else self.f_cell)
+                    p.setFont(self._font_for(st))
                     rect = QRect(x + 4, y, w - 8, self.rh)
                     tw = self.fm.horizontalAdvance(txt)
                     if tw > w - 8:
                         txt = "#" * max(1, (w - 8) // max(1, self.fm.horizontalAdvance("#"))) if right and not is_err \
                             else self.fm.elidedText(txt, Qt.ElideRight, w - 8)
-                    p.drawText(rect, (Qt.AlignRight if right else Qt.AlignLeft) | Qt.AlignVCenter, txt)
+                    horiz = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(al) \
+                        or (Qt.AlignRight if right else Qt.AlignLeft)
+                    p.drawText(rect, horiz | Qt.AlignVCenter, txt)
             # grid lines
             p.setPen(QPen(QColor(t["grid"]), 1))
             for i in range(nrows_vis + 1):
@@ -770,6 +839,15 @@ class GridView(QAbstractScrollArea):
     def _paint_selection(self, p, top, nvis):
         t = THEME
         acc = QColor(t["accent"])
+        for blk, _m in self.extra:
+            er = self._rect_of_block(blk)
+            if er is not None:
+                ef = QColor(t["sel_fill"])
+                ef.setAlpha(t["sel_alpha"])
+                p.fillRect(er, ef)
+                p.setPen(QPen(acc, 1))
+                p.setBrush(Qt.NoBrush)
+                p.drawRect(er.adjusted(0, 0, -1, -1))
         r0, c0, r1, c1 = self.block()
         rect = self._rect_of_block((r0, c0, r1, c1))
         if rect is not None and (r0, c0) != (r1, c1):
@@ -783,6 +861,13 @@ class GridView(QAbstractScrollArea):
             p.setPen(QPen(acc, 2))
             p.setBrush(Qt.NoBrush)
             p.drawRect(rect.adjusted(0, 0, -1, -1))
+            vr = self.validation_rect()
+            if vr is not None:
+                p.fillRect(vr, QColor(t["header"]))
+                p.setPen(QPen(QColor(t["border"]), 1))
+                p.drawRect(vr.adjusted(0, 0, -1, -1))
+                p.setPen(QColor(t["text"]))
+                p.drawText(vr, Qt.AlignCenter, "▾")
             if self.mode == "cells" and not self.editor.isVisible():
                 hr = self.handle_rect()
                 if hr is not None:
@@ -827,11 +912,45 @@ class GridView(QAbstractScrollArea):
             return
         r = self.cell_rect(pos, c)
         right = is_numeric(self.doc.schema[self.doc.columns[c]])
-        p.setPen(QColor(THEME["text"]))
-        p.setFont(self.f_cell)
+        st = self._page_styles(pg).get((local, c))
+        if st and st.get("bg"):
+            p.fillRect(r.adjusted(0, 0, -1, -1), QColor(st["bg"]))
+        p.setPen(QColor(st["fg"]) if st and st.get("fg") else QColor(THEME["text"]))
+        p.setFont(self._font_for(st))
         if self.fm.horizontalAdvance(txt) > r.width() - 8:
             txt = self.fm.elidedText(txt, Qt.ElideRight, r.width() - 8)
-        p.drawText(r.adjusted(4, 0, -4, 0), (Qt.AlignRight if right else Qt.AlignLeft) | Qt.AlignVCenter, txt)
+        horiz = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(st.get("align") if st else None) \
+            or (Qt.AlignRight if right else Qt.AlignLeft)
+        p.drawText(r.adjusted(4, 0, -4, 0), horiz | Qt.AlignVCenter, txt)
+
+    def validation_rect(self):
+        """The little ▾ button on the active cell when its column has a drop-down list (Data validation)."""
+        if self.mode != "cells" or self.editor.isVisible() or not self.doc.n_rows:
+            return None
+        import validation
+        rule = validation.rule_for(self.doc, self.doc.columns[self.active[1]])
+        if not rule or rule["type"] != "list":
+            return None
+        r = self.cell_rect(*self.active)
+        if r.bottom() < self.hh or r.top() > self.viewport().height():
+            return None
+        return QRect(r.right() - 17, r.top() + 1, 16, r.height() - 3)
+
+    def open_validation_list(self):
+        import validation
+        rule = validation.rule_for(self.doc, self.doc.columns[self.active[1]])
+        if not rule or rule["type"] != "list":
+            return
+        from PySide6.QtWidgets import QMenu
+        m = QMenu(self)
+        cur = self.cell_text(*self.active)
+        for item in rule["items"][:400]:
+            a = m.addAction(item)
+            a.setCheckable(True)
+            a.setChecked(item == cur)
+            a.triggered.connect(lambda _=False, it=item: self.main.commit_entry(it, block=False))
+        r = self.cell_rect(*self.active)
+        m.exec(self.viewport().mapToGlobal(QPoint(r.left(), r.bottom())))
 
     def handle_rect(self):
         r0, c0, r1, c1 = self.block()
@@ -862,6 +981,11 @@ class GridView(QAbstractScrollArea):
         p.save()
         p.setClipRect(cx0, 0, cx1 - cx0, self.hh)
         p.fillRect(cx0, 0, cx1 - cx0, self.hh, QColor(t["header"]))
+        tbl = getattr(doc, "table", None)
+        tcol = None
+        if tbl and not tbl.get("range"):
+            import xltables
+            tcol = QColor(xltables.colors(tbl.get("style"))[0])
         r0, c0, r1, c1 = self.block()
         whole = self.mode in ("cols", "all")
         sort = {c: d for c, d in (doc.sort_spec or [])}
@@ -877,6 +1001,8 @@ class GridView(QAbstractScrollArea):
             w = self.cum[c + 1] - self.cum[c]
             name = cols[c]
             sel = c0 <= c <= c1
+            if tcol is not None:
+                p.fillRect(x, top_h, w, hh - top_h, tcol)
             if sel:
                 p.fillRect(x, 0, w, hh, QColor(t["accent_soft"] if not whole else t["header_sel"]))
                 p.fillRect(x, hh - 2, w, 2, QColor(t["accent"]))
@@ -920,7 +1046,7 @@ class GridView(QAbstractScrollArea):
                 p.setPen(QColor(t["accent"]))
                 p.drawText(QRect(left, top_h, 14, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, "ƒ")
                 left += fm_hdr.horizontalAdvance("ƒ ")
-            p.setPen(QColor(t["header_sel_text"] if sel else t["text"]))
+            p.setPen(QColor("#ffffff") if (tcol is not None and not sel) else QColor(t["header_sel_text"] if sel else t["text"]))
             label = fm_hdr.elidedText(name, Qt.ElideRight, max(8, right - left))
             p.drawText(QRect(left, top_h, right - left, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, label)
             p.setPen(QColor(t["grid"]))
@@ -1321,6 +1447,8 @@ class GridView(QAbstractScrollArea):
         if k == Qt.Key_A and ctrl:
             self.set_selection(self.active, None, mode="all", ensure=False)
             return
+        if k == Qt.Key_Down and (e.modifiers() & Qt.AltModifier) and self.validation_rect() is not None:
+            return self.open_validation_list()
         if k == Qt.Key_Space and ctrl and shift:
             self.set_selection(self.active, None, mode="all", ensure=False)
             return
@@ -1448,6 +1576,23 @@ class GridView(QAbstractScrollArea):
             self.main.formula_bar_enter()
         self.setFocus()
         shift = bool(e.modifiers() & Qt.ShiftModifier)
+        ctrl = bool(e.modifiers() & Qt.ControlModifier) and not shift
+        if ctrl and area in ("cell", "colhdr", "rowhdr") and self.doc.n_rows:
+            # Ctrl+click: keep what is selected and add another block
+            keep = self.extra + [(self.block(), self.mode)]
+            if area == "colhdr":
+                self.set_selection((self.stop, c), None, mode="cols", ensure=False, keep_extra=True)
+                self.drag = "cols"
+            elif area == "rowhdr":
+                self.set_selection((r, self.active[1]), None, mode="rows", ensure=False, keep_extra=True)
+                self.drag = "rows"
+            else:
+                self.set_selection((r, c), ensure=False, keep_extra=True)
+                self.drag = "select"
+            self.extra = keep
+            self.viewport().update()
+            self.selection_changed.emit()
+            return
         if area == "colhdr":
             fb = self.filter_button_rect(c) if c >= 0 else None
             if fb is not None and fb.adjusted(-2, -2, 2, 2).contains(pos):
@@ -1485,6 +1630,10 @@ class GridView(QAbstractScrollArea):
             return
         if area == "corner":
             self.set_selection(self.active, None, mode="all", ensure=False)
+            return
+        vr = self.validation_rect()
+        if vr is not None and area == "cell" and vr.contains(pos):
+            self.open_validation_list()
             return
         hr = self.handle_rect()
         if self.mode == "cells" and hr is not None and hr.adjusted(-3, -3, 3, 3).contains(pos):

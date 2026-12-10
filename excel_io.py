@@ -42,7 +42,8 @@ def xlsx_num_format(fmt: dict | None) -> str | None:
 
 
 def write_xlsx(path: str, columns: list, total: int, get_chunk, chunk_rows: int = 100_000,
-               sheet_base: str = "Sheet", formats: dict | None = None) -> int:
+               sheet_base: str = "Sheet", formats: dict | None = None, col_styles: dict | None = None,
+               cell_styles: dict | None = None, table: dict | None = None) -> int:
     """Stream rows into an .xlsx file with constant memory. Files with more rows than one
     Excel sheet holds are split over several sheets. Returns the number of sheets."""
     import xlsxwriter
@@ -51,7 +52,23 @@ def write_xlsx(path: str, columns: list, total: int, get_chunk, chunk_rows: int 
         raise ValueError(f"Excel holds at most {EXCEL_MAX_COLS:,} columns; this table has {len(columns):,}.")
     per_sheet = EXCEL_MAX_ROWS - 1
     tmp = path + ".tmp-gigarow.xlsx"
-    wb = xlsxwriter.Workbook(tmp, {"constant_memory": True, "strings_to_formulas": False,
+    import xltables
+    n_sheets = max(1, -(-total // per_sheet))
+    xr = (table or {}).get("xrange")
+    use_table = bool(table and n_sheets == 1 and 0 < total <= xltables.MAX_EXPORT_ROWS and columns
+                     and xltables.valid_name(table.get("name", "")) is None
+                     and (xr is not None or len({str(c).lower() for c in columns}) == len(columns)))
+    t_headers = None
+    if use_table and xr is not None:               # a table on part of the sheet: its first row is the header
+        try:
+            hrow = get_chunk(xr["row"], 1).row(0)[xr["c0"]:xr["c1"] + 1]
+            t_headers = ["" if v is None else str(v) for v in hrow]
+            if (any(not h for h in t_headers) or len({h.lower() for h in t_headers}) != len(t_headers)
+                    or xr["nrows"] < 2 or xr["row"] + xr["nrows"] > total):
+                use_table = False
+        except Exception:  # noqa: BLE001
+            use_table = False
+    wb = xlsxwriter.Workbook(tmp, {"constant_memory": not use_table, "strings_to_formulas": False,
                                    "strings_to_urls": False, "strings_to_numbers": False,
                                    "nan_inf_to_errors": True, "default_date_format": "yyyy-mm-dd",
                                    "use_zip64": True})
@@ -62,7 +79,38 @@ def write_xlsx(path: str, columns: list, total: int, get_chunk, chunk_rows: int 
         nf = xlsx_num_format((formats or {}).get(c))
         if nf:
             num_fmts[i] = wb.add_format({"num_format": nf})
-    n_sheets = max(1, -(-total // per_sheet))
+    col_styles = {columns.index(k): v for k, v in (col_styles or {}).items() if k in columns}
+    cell_styles = cell_styles or {}               # {position: {column index: style}}
+    fmt_cache = {}
+
+    def styled(ci, pos, base_fmt=None):
+        st = dict(col_styles.get(ci) or {})
+        st.update((cell_styles.get(pos) or {}).get(ci) or {})
+        if not st:
+            return base_fmt
+        nf = xlsx_num_format((formats or {}).get(columns[ci]))
+        key = (tuple(sorted(st.items())), nf)
+        f = fmt_cache.get(key)
+        if f is None:
+            props = {}
+            if st.get("bold"):
+                props["bold"] = True
+            if st.get("italic"):
+                props["italic"] = True
+            if st.get("underline"):
+                props["underline"] = 1
+            if st.get("fg"):
+                props["font_color"] = st["fg"]
+            if st.get("bg"):
+                props["bg_color"] = st["bg"]
+                props["pattern"] = 1
+            if st.get("align"):
+                props["align"] = st["align"]
+            if nf:
+                props["num_format"] = nf
+            f = fmt_cache[key] = wb.add_format(props)
+        return f
+
     try:
         for sh in range(n_sheets):
             name = sheet_base if n_sheets == 1 else f"{sheet_base} {sh + 1}"
@@ -74,23 +122,38 @@ def write_xlsx(path: str, columns: list, total: int, get_chunk, chunk_rows: int 
             for start in range(first, last, chunk_rows):
                 df = get_chunk(start, min(chunk_rows, last - start))
                 for row in df.iter_rows():
+                    pos = first + r - 1
                     for c, v in enumerate(row):
+                        sf = styled(c, pos) if (col_styles or cell_styles) else None
                         if v is None:
+                            if sf is not None:
+                                ws.write_blank(r, c, None, sf)
                             continue
                         if isinstance(v, str):
-                            ws.write_string(r, c, v[:EXCEL_MAX_CHARS])
+                            ws.write_string(r, c, v[:EXCEL_MAX_CHARS], sf)
                         elif isinstance(v, bool):
-                            ws.write_boolean(r, c, v)
+                            ws.write_boolean(r, c, v, sf)
                         elif isinstance(v, (int, float)):
-                            ws.write_number(r, c, v, num_fmts.get(c))
+                            ws.write_number(r, c, v, sf or num_fmts.get(c))
                         elif isinstance(v, _dt.datetime):
                             ws.write_datetime(r, c, v.replace(tzinfo=None), dt_fmt)
                         elif isinstance(v, (_dt.date, _dt.time)):
                             ws.write_datetime(r, c, v)
                         else:
-                            ws.write_string(r, c, str(v)[:EXCEL_MAX_CHARS])
+                            ws.write_string(r, c, str(v)[:EXCEL_MAX_CHARS], sf)
                     r += 1
-            ws.autofilter(0, 0, max(0, r - 1), max(0, len(columns) - 1))
+            if use_table and xr is not None:
+                ws.add_table(xr["row"] + 1, xr["c0"], xr["row"] + xr["nrows"], xr["c1"], {
+                    "name": table["name"], "style": table.get("style") or xltables.DEFAULT_STYLE,
+                    "banded_rows": bool(table.get("banded", True)),
+                    "columns": [{"header": h} for h in t_headers]})
+            elif use_table:
+                ws.add_table(0, 0, r - 1, len(columns) - 1, {
+                    "name": table["name"], "style": table.get("style") or xltables.DEFAULT_STYLE,
+                    "banded_rows": bool(table.get("banded", True)),
+                    "columns": [{"header": str(c)} for c in columns]})
+            else:
+                ws.autofilter(0, 0, max(0, r - 1), max(0, len(columns) - 1))
         wb.close()
         os.replace(tmp, path)
     finally:

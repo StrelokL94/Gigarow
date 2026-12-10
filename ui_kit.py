@@ -376,15 +376,10 @@ class Ribbon(QWidget):
         h.addStretch(1)
         qa = QWidget()
         qa.setObjectName("QuickAccess")
-        ql = QHBoxLayout(qa)
-        ql.setContentsMargins(0, 0, 0, 0)
-        ql.setSpacing(1)
-        for a in quick_actions:
-            b = QToolButton()
-            b.setDefaultAction(a)
-            b.setIconSize(QSize(16, 16))
-            b.setAutoRaise(True)
-            ql.addWidget(b)
+        self._ql = QHBoxLayout(qa)
+        self._ql.setContentsMargins(0, 0, 0, 0)
+        self._ql.setSpacing(1)
+        self.set_quick_actions(quick_actions)
         h.addWidget(qa)
         self.collapse_btn = QToolButton()
         self.collapse_btn.setObjectName("CollapseButton")
@@ -398,6 +393,36 @@ class Ribbon(QWidget):
         self.bar.currentChanged.connect(self.pages.setCurrentIndex)
         self.collapsed = False
         self._update_collapse_icon()
+
+    def set_quick_actions(self, actions):
+        """The buttons of the Quick Access Toolbar (top right)."""
+        while self._ql.count():
+            it = self._ql.takeAt(0)
+            if it.widget():
+                it.widget().deleteLater()
+        for a in actions:
+            b = QToolButton()
+            b.setDefaultAction(a)
+            b.setIconSize(QSize(16, 16))
+            b.setAutoRaise(True)
+            self._ql.addWidget(b)
+
+    def remove_pages_from(self, first: int):
+        """Remove the tabs from index `first` on (the user's own tabs are always the last ones)."""
+        while self.bar.count() > first:
+            i = self.bar.count() - 1
+            w = self.pages.widget(i)
+            self.bar.removeTab(i)
+            self.pages.removeWidget(w)
+            w.deleteLater()
+
+    def set_tab_visible(self, i: int, visible: bool):
+        self.bar.setTabVisible(i, visible)
+        if not visible and self.bar.currentIndex() == i:
+            for j in range(self.bar.count()):
+                if self.bar.isTabVisible(j):
+                    self.bar.setCurrentIndex(j)
+                    break
 
     def _clicked(self, i):
         if self.collapsed and i == self.bar.currentIndex():

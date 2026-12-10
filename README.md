@@ -24,7 +24,7 @@ Python 3.10 – 3.13.
   **large-file mode**: the data stays on disk (a Parquet copy in the cache folder) and only what is on
   screen is read. Tested with a 3 GB / 70-million-row CSV: opening used 0.4 GB of RAM, sorting all rows
   used under 1 GB with 2 GB free, saving 0.3 GB.
-- Welcome screen: Open, **1-million-row sample data**, recent files; reopens last session's files
+- Welcome screen: Open, **1-million-row sample data**, recent files; nothing is reopened automatically
 - **Office-style interface**: ribbon (Home, Insert, Formulas, Data, View, Help), Excel-style formula bar with
   name box, ✕ ✓ ƒx buttons, sheet tabs, status bar with Average/Count/Sum and zoom, splash screen, light/dark theme
 - Custom grid that scrolls through any number of rows: Excel selection (Shift/Ctrl+arrows, Ctrl+Space,
@@ -46,7 +46,16 @@ Python 3.10 – 3.13.
   big files show their first rows at once while the rest loads
 - **Conditional formatting**: highlight rules, top/bottom, above/below average, duplicates, data bars, colour
   scales, custom formulas, rules manager
-- **Freeze columns**, hide/unhide columns
+- **Freeze panes** (rows and columns), hide/unhide rows (Ctrl+9) and columns (Ctrl+0)
+- **Cell formatting** (bold, italic, underline, colours, alignment – with undo, kept in project files and
+  exported to .xlsx), **data validation** (dropdown lists, whole / decimal numbers, text length) and
+  **Flash Fill** (Ctrl+E)
+- **Tables**: Format as table (Ctrl+T) with a name and colour style, banded rows; saved as a real Excel table in .xlsx
+  (up to 300,000 rows); Excel tables are found when you open a workbook and can open as their own tabs;
+  structured references such as `Sales[Price]` in formulas
+- **Customizable ribbon**: Quick Access Toolbar, your own tabs and groups, hide tabs (File ▸ Customize the ribbon)
+- **Filter by a list of values**: paste copied cells into a column's filter menu to keep only those rows
+- Ctrl+click to select several separate ranges; Excel keyboard shortcuts (F5, F12, Ctrl+arrows, Ctrl+;, …)
 - **Data cleaning**: trim / clean spaces, UPPER / lower / Proper, fill empty cells (from above or a value),
   split column, merge columns, remove empty rows, **fix similar spellings** (Madrid / madrid / Madird)
 - **Column profile** panel: blanks, distinct values, statistics, most frequent values, histogram
@@ -68,10 +77,18 @@ Python 3.10 – 3.13.
 - Settings: language, theme, CPU threads, when to use large-file mode, cache folder
 - Crash dialog with "Copy details", log files, optional daily update check
 
+### Speed
+Big CSV files are converted to a temporary Parquet copy when opened (it is deleted when you close the file),
+so scrolling, sorting and filtering then work on the copy. Opening is limited by CSV parsing speed. A user
+reported about 40 s for a 5 GB file; a 2-core cloud test machine converts about 190 MB/s. These are single
+measurements, not a formal benchmark: your times depend on the disk, the CPU and the number of columns.
+Please add your own numbers (CPU, disk, file size, seconds) in an issue or a pull request. The status bar
+shows how long each big file took to open. Excel itself cannot open files over 1,048,576 rows.
+
 ### Large-file mode in detail
 | What | Memory | Notes |
 |---|---|---|
-| Open (first time converts to the cache; reopening the same file is instant) | ~0.4 GB | needs free disk ≈ 30–80% of the CSV size |
+| Open (converts to a temporary copy, deleted when the file is closed) | ~0.4 GB | needs free disk ≈ 30–80% of the CSV size |
 | Scroll, jump, edit cells | ~0.1 GB | edits shown at once |
 | Filter, group by, statistics, find, save | < 1 GB | streaming over the disk copy |
 | Sort | ~1/8 of free RAM | external sort on disk; any file size |
@@ -79,7 +96,7 @@ Python 3.10 – 3.13.
 | Delete/insert rows, dedupe, merge | streaming rewrite | takes about as long as saving |
 
 Undo keeps the last 3 steps in this mode (each can be a copy of the data on disk). Temporary copies are
-deleted when the tab closes; conversion caches unused for 30 days are removed automatically.
+deleted when the tab closes; leftovers of a crash are removed after a day.
 
 ## Build for Windows
 Push a tag such as `v1.2.0` to GitHub. The workflow in `.github/workflows/build-windows.yml` runs the tests,

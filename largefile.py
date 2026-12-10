@@ -18,8 +18,10 @@ Differences from the in-memory mode, shown to the user in the status bar:
 from __future__ import annotations
 
 import codecs
+import cellstyle
 import glob
 import hashlib
+import logging
 import json
 import math
 import os
@@ -90,7 +92,7 @@ def _remove(path):
         pass
 
 
-def prune_cache(max_age_days=30):
+def prune_cache(max_age_days=1):
     """Delete conversion caches not used for a month and leftovers of crashed sessions."""
     now = time.time()
     for p in glob.glob(os.path.join(cache_dir(), "*")):
@@ -116,8 +118,29 @@ def _transcode_to_utf8(path, encoding, out):
             fo.write(dec.decode(chunk))
 
 
+def _low_memory_needed() -> bool:
+    """The memory-saving CSV reader is ~20% slower; only use it when the computer has little free RAM."""
+    try:
+        import psutil
+        return psutil.virtual_memory().available < 6e9
+    except Exception:  # noqa: BLE001
+        return True
+
+
+LAST_OPEN: dict = {}          # how the last file was opened: {"cached": bool, "secs": float, "gb": float}
+
+
 def convert_to_cache(path: str, opts: LoadOptions | None = None):
     """CSV/TSV/Parquet -> Parquet cache with a row id. Reused while the source file is unchanged."""
+    t0 = time.time()
+    out, info = _convert_to_cache(path, opts)
+    LAST_OPEN.update(cached=bool(info.get("_cached")), secs=time.time() - t0, gb=os.path.getsize(path) / 1e9)
+    info.pop("_cached", None)
+    logging.getLogger("Gigarow").info("large-file open: %s", LAST_OPEN)
+    return out, info
+
+
+def _convert_to_cache(path: str, opts: LoadOptions | None = None):
     opts = opts or LoadOptions()
     st = os.stat(path)
     key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{opts}".encode()).hexdigest()[:20]
@@ -126,7 +149,9 @@ def convert_to_cache(path: str, opts: LoadOptions | None = None):
     if os.path.exists(out) and os.path.exists(meta_path):
         os.utime(out)
         with open(meta_path, encoding="utf-8") as f:
-            return out, json.load(f)
+            info = json.load(f)
+        info["_cached"] = True
+        return out, info
     need = st.st_size / 1e9 * 0.8
     if free_disk_gb() < need:
         raise OSError(f"Not enough free disk space for large-file mode: about {need:.1f} GB needed in {cache_dir()}.")
@@ -148,19 +173,41 @@ def convert_to_cache(path: str, opts: LoadOptions | None = None):
                 src = temp_text
             kw = dict(separator=sep, has_header=opts.has_header, encoding="utf8-lossy",
                       truncate_ragged_lines=True, try_parse_dates=opts.parse_dates and not opts.all_text,
-                      low_memory=True)
+                      low_memory=False)
             if opts.all_text:
                 kw["infer_schema"] = False
             else:
                 kw["infer_schema_length"] = 50000
             if opts.decimal_comma and sep != ",":
                 kw["decimal_comma"] = True
+            if not opts.all_text:
+                from engine import fast_schema
+                _sch = fast_schema(src, kw, opts.parse_dates)
+                if _sch:
+                    kw["schema"] = _sch
+                    kw["try_parse_dates"] = False
+                    kw.pop("infer_schema_length", None)
             try:
                 pl.scan_csv(src, **kw).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
             except Exception as first:  # noqa: BLE001  mixed types further down -> all text
                 _remove(tmp)
+                if "schema" in kw:
+                    from engine import sample_rows
+                    if sample_rows(src, sep)[1] <= 60:  # narrow file: the old full inference is cheap
+                        try:
+                            k2 = dict(kw); k2.pop("schema")
+                            k2.update(infer_schema_length=50000, try_parse_dates=opts.parse_dates)
+                            pl.scan_csv(src, **k2).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
+                            os.replace(tmp, out)
+                            with open(meta_path, "w", encoding="utf-8") as f:
+                                json.dump(info, f)
+                            prune_cache()
+                            return out, info
+                        except Exception:  # noqa: BLE001
+                            _remove(tmp)
                 kw.pop("infer_schema_length", None)
                 kw.pop("decimal_comma", None)
+                kw.pop("schema", None)
                 kw.update(infer_schema=False, try_parse_dates=False)
                 pl.scan_csv(src, **kw).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
                 info["note"] = ("Some columns had mixed types, so everything was loaded as text "
@@ -364,12 +411,13 @@ class DiskDocument(Document):
         return (self.cache, list(self.steps), dict(self.overlay), dict(self.formulas), dict(self.formula_deps),
                 dict(self.formula_agg), self.filter_text, list(self.sort_spec), self.view_path, self.view_from,
                 self.view_n, self._total, self.stale_formulas, dict(self.formula_anchor),
-                [dict(r) for r in self.regions], set(self._empty_cols))
+                [dict(r) for r in self.regions], set(self._empty_cols), cellstyle.snapshot(self))
 
     def _restore(self, st):
         (self.cache, self.steps, self.overlay, self.formulas, self.formula_deps, self.formula_agg,
          self.filter_text, self.sort_spec, self.view_path, self.view_from, self.view_n, self._total,
-         self.stale_formulas, self.formula_anchor, self.regions, self._empty_cols) = st
+         self.stale_formulas, self.formula_anchor, self.regions, self._empty_cols, styles) = st
+        cellstyle.restore(self, styles)
         self.view_idx = True if self.view_path else None
         self._refresh_meta()
 
@@ -903,6 +951,10 @@ class DiskDocument(Document):
         self._need(old)
         def fn():
             nm = self._check_name(new)
+            import cellstyle
+            cellstyle.rename_column(self, old, nm)
+            import validation
+            validation.rename_column(self, old, nm)
             self._add_step(lambda lf, o=old, n=nm: lf.rename({o: n}))
             import re
             pat = re.compile(r"\[\s*" + re.escape(old) + r"\s*\]", re.I)

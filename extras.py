@@ -294,8 +294,9 @@ GRID_KEYS = [
     ("Drag a selected header", "Move columns"),
     ("F5 / Ctrl+G", "Go to a cell, range, row or column"), ("F12", "Save as"), ("Ctrl+PgUp / Ctrl+PgDn", "Previous / next sheet"),
     ("Shift+F11", "New sheet"), ("Ctrl+;", "Insert today's date"), ("Ctrl+Shift+:", "Insert the current time"),
-    ("Ctrl+0 / Ctrl+Shift+0", "Hide / unhide columns"), ("Ctrl+Shift+Space", "Select all"),
+    ("Ctrl+0 / Ctrl+Shift+0", "Hide / unhide columns"), ("Ctrl+9 / Ctrl+Shift+9", "Hide / unhide rows"), ("Ctrl+Shift+Space", "Select all"),
     ("Ctrl+Backspace", "Scroll to the active cell"), ("Ctrl+Alt+V", "Paste values only"),
+    ("Ctrl+click / Ctrl+drag", "Select several separate cells or ranges"), ("Ctrl+B / Ctrl+I / Ctrl+U", "Bold / italic / underline"), ("Ctrl+E", "Flash Fill: fill the column from the examples above"), ("Ctrl+T", "Format as table"),
 ]
 
 
