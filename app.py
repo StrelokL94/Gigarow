@@ -33,7 +33,7 @@ from formula import FUNCTION_HELP, FormulaError, col_letter, letters_to_index
 from i18n import ct, tr, untr
 import fill
 import ui_kit
-from formula_ui import FormulaAssist, InsertFunctionDialog, as_entry
+from formula_ui import FormulaAssist, InsertFunctionDialog, as_entry, close_parens
 from grid import GridView
 from ui_kit import THEME, Ribbon, ZoomControl
 from ui_kit import icon as ui_icon
@@ -964,8 +964,9 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().tabBarDoubleClicked.connect(self.rename_sheet)
         self.tabs.tabBar().setContextMenuPolicy(Qt.CustomContextMenu)
         self.tabs.tabBar().customContextMenuRequested.connect(self.tab_menu)
-        self.tabs.currentChanged.connect(lambda *_: (self.update_status(), self.on_current_changed(),
-                                                     self.on_selection_changed()))
+        self.edit_sheet = None           # the sheet where a cell / formula-bar entry is open
+        self.tabs.currentChanged.connect(lambda *_: (self._tab_changed_edit(), self.update_status(),
+                                                     self.on_current_changed(), self.on_selection_changed()))
         self.add_sheet_btn = QToolButton()
         self.add_sheet_btn.setObjectName("AddSheet")
         self.add_sheet_btn.setToolTip(tr("New sheet"))
@@ -1675,7 +1676,73 @@ class MainWindow(QMainWindow):
             return True
         return False
 
+    def edit_target(self):
+        """The line edit that holds the formula being typed (cell editor or formula bar), even on a hidden sheet."""
+        src = getattr(self, "edit_sheet", None)
+        if src is None:
+            return None
+        if self.formula_bar.editing:
+            return self.formula_bar
+        ed = src.grid.editor
+        return None if ed.isHidden() else ed
+
+    def sheet_ref_prefix(self, sheet):
+        """'Sheet2!' (quoted when needed) for a reference to a cell of `sheet` typed on another sheet."""
+        import analysis
+        title = sheet.doc.title
+        tail = re.split(r"\s[–-]\s", title)[-1].strip()
+        cands = [tail, os.path.splitext(tail)[0], os.path.splitext(title)[0], title]
+        for c in cands:
+            if c and self.find_sheet_doc(c) is sheet.doc:
+                name = c
+                break
+        else:
+            name = analysis.table_name(title, set())
+        if re.fullmatch(r"[A-Za-z_][\w.]*", name):
+            return name + "!"
+        return "'" + name.replace("'", "''") + "'!"
+
+    def xedit_return(self):
+        src = getattr(self, "edit_sheet", None)
+        if src is not None:
+            self.tabs.setCurrentWidget(src)
+
+    def xedit_finish(self, how):
+        """Enter on another sheet: the formula is entered into the cell it was typed in."""
+        src = getattr(self, "edit_sheet", None)
+        ed = self.edit_target()
+        if src is None or ed is None:
+            return
+        text = ed.text()
+        self.tabs.setCurrentWidget(src)
+        if ed is self.formula_bar:
+            self.formula_bar_enter(block=how == "block", move=None if how in ("block", "stay") else how)
+        else:
+            src.grid._editor_finished(text, how)
+
+    def xedit_cancel(self):
+        src = getattr(self, "edit_sheet", None)
+        if src is None:
+            return
+        self.tabs.setCurrentWidget(src)
+        if self.formula_bar.editing:
+            self.formula_bar_cancel()
+        else:
+            src.grid.cancel_edit()
+
+    def _tab_changed_edit(self):
+        for i in range(self.tabs.count()):
+            g = self.tabs.widget(i).grid
+            g.point_span = g.point_cell = None
+        s = self.sheet()
+        if getattr(self, "edit_sheet", None) is not None and s is self.edit_sheet:
+            ed = self.edit_target()
+            if ed is not None:
+                ed.setFocus()
+        self.update_mode()
+
     def editor_started(self, editor):
+        self.edit_sheet = self.sheet() if editor is self.formula_bar else editor.grid.sheet
         self.fb_cancel.setEnabled(True)
         self.fb_ok.setEnabled(True)
         if editor is not self.formula_bar:
@@ -1690,6 +1757,7 @@ class MainWindow(QMainWindow):
             self.formula_bar.setText(text)
 
     def editor_finished(self):
+        self.edit_sheet = None
         self.fb_cancel.setEnabled(False)
         self.fb_ok.setEnabled(False)
         ed = getattr(self, "_mirrored", None)
@@ -1704,7 +1772,11 @@ class MainWindow(QMainWindow):
     def update_mode(self):
         s = self.sheet()
         g = s.grid if s else None
-        if g is not None and (g.editor.isVisible() or self.formula_bar.editing):
+        src = self.edit_sheet
+        if g is not None and src is not None and src is not s:
+            ed = src.grid.editor
+            mode = "Point" if g.point_span else ("Enter" if getattr(ed, "enter_mode", True) else "Edit")
+        elif g is not None and (g.editor.isVisible() or self.formula_bar.editing):
             if g.point_span:
                 mode = "Point"
             elif g.editor.isVisible():
@@ -1717,7 +1789,7 @@ class MainWindow(QMainWindow):
 
     def on_current_changed(self):
         s = self.sheet()
-        if self.formula_bar.editing or (s is not None and s.grid.editor.isVisible()):
+        if self.edit_sheet is not None or self.formula_bar.editing or (s is not None and s.grid.editor.isVisible()):
             return
         cur = s.current_abs() if s else None
         if not cur or cur[1] >= len(s.doc.columns):
@@ -1934,6 +2006,7 @@ class MainWindow(QMainWindow):
         cur = s.current_abs() if s else None
         if not cur:
             return
+        text = close_parens(text)
         entry = as_entry(text)
         if entry != text:                       # '+A1*2' → '=+A1*2', unless it is not a valid formula ('-abc')
             try:
@@ -3306,6 +3379,10 @@ class MainWindow(QMainWindow):
             r = QMessageBox.question(self, APP_NAME, f"'{w.doc.title}' has unsaved changes. Close anyway?")
             if r != QMessageBox.Yes:
                 return
+        if w is self.edit_sheet:
+            self.formula_bar.editing = False
+            w.grid.editor.hide()
+            self.editor_finished()
         self.tabs.removeTab(i)
         try:
             w.doc.close()

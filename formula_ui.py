@@ -23,6 +23,27 @@ def formula_start(text: str) -> bool:
     return bool(text) and text[0] in "=+-"
 
 
+def close_parens(text: str) -> str:
+    """Like Excel: a formula entered with open brackets gets the missing ')' added (=SUM(A1:A5 -> =SUM(A1:A5))."""
+    if not isinstance(text, str) or not formula_start(text):
+        return text
+    depth, q, br = 0, False, False
+    for ch in text:
+        if ch == '"':
+            q = not q
+        elif q:
+            continue
+        elif ch == "[":
+            br = True
+        elif ch == "]":
+            br = False
+        elif not br and ch == "(":
+            depth += 1
+        elif not br and ch == ")":
+            depth = max(0, depth - 1)
+    return text + ")" * depth if depth and not q else text
+
+
 def as_entry(text: str) -> str:
     """What is stored for a typed entry: '+A1*2' or '-B3' become '=+A1*2' / '=-B3' (Excel does the same);
     plain numbers like '-5' or '+34' stay numbers."""

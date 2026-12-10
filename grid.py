@@ -1226,17 +1226,25 @@ class GridView(QAbstractScrollArea):
     def _ref_text(self, blk):
         r0, c0, r1, c1 = blk
         doc = self.doc
+        prefix = self.main.sheet_ref_prefix(self.sheet) if self._foreign_edit() else ""
         if self.mode_point_cols:
             a, b = col_letter(c0), col_letter(c1)
-            return f"{a}:{b}"
+            return f"{prefix}{a}:{b}"
         a = f"{col_letter(c0)}{doc.rid_at(r0) + 1}"
         if (r0, c0) == (r1, c1):
-            return a
-        return f"{a}:{col_letter(c1)}{doc.rid_at(r1) + 1}"
+            return prefix + a
+        return f"{prefix}{a}:{col_letter(c1)}{doc.rid_at(r1) + 1}"
+
+    def _foreign_edit(self):
+        """A formula is being typed on ANOTHER sheet: clicks and keys here insert Sheet!A1 references into it."""
+        src = self.main.edit_sheet
+        return src is not None and src is not self.sheet
 
     mode_point_cols = False
 
     def _point_target(self):
+        if self._foreign_edit():
+            return self.main.edit_target()
         if self.editor.isVisible():
             return self.editor
         if self.main.formula_bar_editing():
@@ -1266,7 +1274,8 @@ class GridView(QAbstractScrollArea):
         ed.setCursorPosition(s + len(ref))
         self.point_span = (s, s + len(ref))
         self.point_cell = blk
-        ed.setFocus()
+        if not self._foreign_edit():
+            ed.setFocus()
         self.viewport().update()
         self.main.update_mode()
 
@@ -1357,6 +1366,39 @@ class GridView(QAbstractScrollArea):
 
     # ================================================================ keyboard
     def keyPressEvent(self, e):
+        if self._foreign_edit() and self._point_target() is not None:
+            self._foreign_key(e)
+            return
+        self._key_press(e)
+
+    def _foreign_key(self, e):
+        """Keys on a sheet while a formula is open on another sheet (Excel's cross-sheet point mode)."""
+        k, mods = e.key(), e.modifiers()
+        main = self.main
+        if k in (Qt.Key_Return, Qt.Key_Enter):
+            main.xedit_finish("block" if mods & Qt.ControlModifier else "up" if mods & Qt.ShiftModifier else "down")
+        elif k == Qt.Key_Tab:
+            main.xedit_finish("right")
+        elif k == Qt.Key_Backtab:
+            main.xedit_finish("left")
+        elif k == Qt.Key_Escape:
+            main.xedit_cancel()
+        elif k in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and not (mods & (Qt.ControlModifier | Qt.ShiftModifier)):
+            self.point_key(k)
+        elif k in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):
+            return
+        elif e.text() and not (mods & Qt.ControlModifier):
+            ed = main.edit_target()                 # typing goes on in the formula: back to its sheet
+            main.xedit_return()
+            if ed is not None:
+                QApplication.sendEvent(ed, e)
+        else:
+            before = (self.block(), self.mode)
+            self._key_press(e)                       # Ctrl+Space (column), Shift+arrows (range), Ctrl+arrows ...
+            if (self.block(), self.mode) != before and self._point_target() is not None:
+                self.insert_ref(self.block(), cols=self.mode == "cols")
+
+    def _key_press(self, e):
         k, mods = e.key(), e.modifiers()
         ctrl, shift = bool(mods & Qt.ControlModifier), bool(mods & Qt.ShiftModifier)
         doc = self.doc
@@ -1558,7 +1600,10 @@ class GridView(QAbstractScrollArea):
         if e.button() != Qt.LeftButton:
             return
         # point mode: clicking while typing a formula inserts references
-        if (self.editor.isVisible() or self.main.formula_bar_editing()) and self.can_point() and area in ("cell", "colhdr"):
+        if self._foreign_edit() and not (self._point_target() is not None and self.can_point()
+                                          and area in ("cell", "colhdr")):
+            return                                   # a formula is open on another sheet: only references can be clicked
+        if self._point_target() is not None and self.can_point() and area in ("cell", "colhdr"):
             if area == "colhdr":
                 self.insert_ref((0, c, max(0, self.doc.n_rows - 1), c), cols=True)
                 self.drag = "pointcol"
@@ -1776,7 +1821,7 @@ class GridView(QAbstractScrollArea):
             self.set_selection((self.stop, self.drag_start[1]), None, mode="cols", ensure=False)
         elif d in ("point", "pointcol"):
             ed = self._point_target()
-            if ed is not None:
+            if ed is not None and not self._foreign_edit():
                 ed.setFocus()
         self.current_changed.emit()
 
