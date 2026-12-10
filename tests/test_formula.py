@@ -28,11 +28,9 @@ def ev(doc, f):
     ("=Price*Qty", [10.0, 40.0, 91.5, 160.0]),
     ("=B*C", [10.0, 40.0, 91.5, 160.0]),
     ("=SUM(Price)", [100.5] * 4),
-    ("=SUMA(B:B)", [100.5] * 4),
     ("=SUM(B2:B3)", [50.5] * 4),
     ("=B3", [30.5] * 4),
     ("=IF(Qty>2;\"big\";\"small\")", ["small", "small", "big", "big"]),
-    ("=SI(Qty>2,1,0)", [0, 0, 1, 1]),
     ("=COUNTIF(City,\"madrid\")", [2] * 4),
     ("=COUNTIF(Price,\">=20\")", [3] * 4),
     ("=SUMIF(City,\"Madrid\",Price)", [40.5] * 4),
@@ -72,7 +70,7 @@ def test_unique_sort_filter_spill():
     assert d.formula_at(3, "U") == "=UNIQUE(A:A)"            # spilled cells show the formula
     d.set_cells([(1, "U", "=SORT(UNIQUE([City]), 1, -1)")])
     assert d.base["U"].to_list()[1:4] == ["Paris", "Madrid", "Berlin"]
-    d.set_cells([(1, "U", "=FILTRAR(A1:A6; B1:B6>4)")])
+    d.set_cells([(1, "U", "=FILTER(A1:A6, B1:B6>4)")])
     assert d.base["U"].to_list()[1:4] == ["Madrid", "Madrid", "Paris"]
     d.set_cells([(1, "U", "=COUNTA(UNIQUE(A:A))")])            # replacing the list clears it
     assert d.base["U"].to_list() == [None, "3", None, None, None, None]

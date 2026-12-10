@@ -20,11 +20,6 @@ _LISTS = [
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"],
     ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
      "November", "December"],
-    ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
-    ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
-    ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"],
-    ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre",
-     "noviembre", "diciembre"],
     ["Q1", "Q2", "Q3", "Q4"],
 ]
 _NUM_SUFFIX = re.compile(r"^(.*?)(\d+)(\D*)$", re.S)
@@ -76,7 +71,7 @@ def series(src: list, m: int, backwards: bool = False) -> pl.Series:
         return pl.select(pl.lit(last) + pl.duration(days=pl.lit((t * days).round(0).cast(pl.Int64)))).to_series()
 
     if vals and len(vals) == h and all(isinstance(v, str) for v in seq):
-        for lst in _LISTS:                              # Mon, Tue… / enero, febrero…
+        for lst in _LISTS:                              # Mon, Tue… / January, February…
             low = [x.lower() for x in lst]
             if all(v.lower() in low for v in seq):
                 i0 = low.index(seq[-1].lower())

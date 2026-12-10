@@ -81,7 +81,7 @@ def _split_args(syntax: str):
 def syntax_html(entry, arg_index: int) -> str:
     syn = F.syntax(entry)
     name, args = _split_args(syn)
-    sep = "; " if F.lang() == "es" else ", "
+    sep = ", "
     parts = []
     for i, a in enumerate(args):
         cur = i == arg_index or (i == len(args) - 1 and arg_index >= len(args) and "…" in a)
@@ -323,7 +323,7 @@ class InsertFunctionDialog(QDialog):
         cat = self.cat.currentData()
         if q:
             names = [n for n, e in F.FUNCTIONS.items()
-                     if q in n.lower() or q in (e["es_name"] or "").lower() or q in F.description(e).lower()
+                     if q in n.lower() or q in F.description(e).lower()
                      or q in e["en"].lower()]
         elif cat == "Most used":
             names = F.MOST_USED

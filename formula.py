@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import math
+import random as _random
 import re
 from functools import reduce
 
@@ -228,15 +229,15 @@ class _Parser:
                 self.take()
                 args = []
                 if not self.is_op(")"):
-                    args.append(self.comparison())
+                    args.append(("missing",) if self.is_op(",") else self.comparison())
                     while self.is_op(","):
                         self.take()
-                        args.append(self.comparison())
+                        args.append(("missing",) if self.is_op(",", ")") else self.comparison())
                 self.expect(")")
                 return ("func", v.upper(), args)
-            if v.upper() in ("TRUE", "VERDADERO"):
+            if v.upper() == "TRUE":
                 return ("bool", True)
-            if v.upper() in ("FALSE", "FALSO"):
+            if v.upper() == "FALSE":
                 return ("bool", False)
             return ("name", v)
         if k == "op" and v == "(":
@@ -252,29 +253,38 @@ _AGG = {
     "MEDIAN": "median", "STDEV": "std", "STDEV.S": "std", "VAR": "var", "VAR.S": "var",
     "COUNT": "count", "COUNTA": "counta", "COUNTBLANK": "countblank", "PRODUCT": "product",
 }
-# Spanish Excel names -> English
-_ALIASES = {
-    "SUMA": "SUM", "PROMEDIO": "AVERAGE", "CONTAR": "COUNT", "CONTARA": "COUNTA", "SI": "IF",
-    "Y": "AND", "O": "OR", "NO": "NOT", "REDONDEAR": "ROUND", "CONTAR.SI": "COUNTIF",
-    "SUMAR.SI": "SUMIF", "PROMEDIO.SI": "AVERAGEIF", "CONTAR.SI.CONJUNTO": "COUNTIFS",
-    "SUMAR.SI.CONJUNTO": "SUMIFS", "BUSCARV": "VLOOKUP", "BUSCARX": "XLOOKUP", "SI.ERROR": "IFERROR",
-    "CONCATENAR": "CONCATENATE", "IZQUIERDA": "LEFT", "DERECHA": "RIGHT", "EXTRAE": "MID",
-    "LARGO": "LEN", "MAYUSC": "UPPER", "MINUSC": "LOWER", "ESPACIOS": "TRIM", "HOY": "TODAY",
-    "AHORA": "NOW", "AÑO": "YEAR", "MES": "MONTH", "DIA": "DAY", "DÍA": "DAY", "ABS": "ABS",
-    "RAIZ": "SQRT", "POTENCIA": "POWER", "RESIDUO": "MOD", "ENTERO": "INT", "MEDIANA": "MEDIAN",
-    "SUSTITUIR": "SUBSTITUTE", "ESBLANCO": "ISBLANK", "ESNUMERO": "ISNUMBER", "VALOR": "VALUE",
-    "TEXTO": "TEXT", "FECHA": "DATE", "FILA": "ROW", "HALLAR": "SEARCH", "ENCONTRAR": "FIND",
-    "UNICOS": "UNIQUE", "ÚNICOS": "UNIQUE", "ORDENAR": "SORT", "FILTRAR": "FILTER", "SECUENCIA": "SEQUENCE",
-    "TEXTOANTES": "TEXTBEFORE", "TEXTODESPUES": "TEXTAFTER", "TEXTODESPUÉS": "TEXTAFTER", "CAMBIAR": "SWITCH",
-    "ELEGIR": "CHOOSE", "INDICE": "INDEX", "COINCIDIR": "MATCH", "K.ESIMO.MAYOR": "LARGE",
-    "K.ESIMO.MENOR": "SMALL", "PERCENTIL": "PERCENTILE", "CUARTIL": "QUARTILE", "SUBTOTALES": "SUBTOTAL",
-    "JERARQUIA": "RANK", "JERARQUIA.EQV": "RANK", "RANK.EQ": "RANK",
-}
+# alternative spellings -> the function that implements them
+_ALIASES = {"AVG": "AVERAGE", "MEAN": "AVERAGE", "RANK.EQ": "RANK"}
 
 _TEXT_FUNCS = {"CONCAT", "CONCATENATE", "TEXTJOIN", "UPPER", "LOWER", "PROPER", "TRIM", "LEFT", "RIGHT", "MID",
                "SUBSTITUTE", "TEXT", "TEXTBEFORE", "TEXTAFTER", "REPLACE", "REPT", "CLEAN"}
 
 _DATE_FORMATS = ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y"]
+
+
+def _workday(start, n):
+    if start is None or n is None:
+        return None
+    step = 1 if n >= 0 else -1
+    d, left = start, abs(n)
+    while left:
+        d += _dt.timedelta(days=step)
+        if d.weekday() < 5:
+            left -= 1
+    return d
+
+
+def _networkdays(s, e):
+    if s is None or e is None:
+        return None
+    a, b, sign = (s, e, 1) if s <= e else (e, s, -1)
+    n = 0
+    d = a
+    while d <= b:
+        if d.weekday() < 5:
+            n += 1
+        d += _dt.timedelta(days=1)
+    return n * sign
 
 
 def _lookup_key(e):
@@ -337,6 +347,8 @@ class Compiler:
         if node[0] == "sheet":
             try:
                 frame, other = self._other_sheet(node)
+                if node[2][0] == "cell":
+                    return other.schema.get(other._by_letters(node[2][1]))
                 return other.schema.get(other.resolve(node[2]))
             except FormulaError:
                 return None
@@ -361,6 +373,8 @@ class Compiler:
             return pl.lit(n[1], dtype=pl.String)
         if k == "bool":
             return pl.lit(n[1])
+        if k == "missing":
+            return pl.lit(None)
         if k in ("bracket", "name"):
             col = self.resolve(n)
             self.deps.add(col)
@@ -400,6 +414,8 @@ class Compiler:
             if fn is None:
                 raise FormulaError(f"Unknown function {n[1]}()")
             return fn(n[2])
+        if k == "sheet" and n[2][0] == "cell":
+            return self._sheet_cell(n)
         if k == "sheet":
             frame, other = self._other_sheet(n)
             col = other.resolve(n[2])
@@ -410,6 +426,21 @@ class Compiler:
             self.has_agg = True
             return pl.lit(s)
         raise FormulaError(f"Cannot compile {k}")
+
+    def _sheet_cell(self, n):
+        """Sheet2!C5: one cell of another sheet (a relative row moves with the row when the formula is filled down)."""
+        frame, other = self._other_sheet(n)
+        inner = n[2]
+        col = other._by_letters(inner[1])
+        ser = frame.get_column(col)
+        self.has_agg = True
+        row_abs = inner[4] if len(inner) > 4 else True
+        if self.anchor_row is not None and not row_abs:
+            off = inner[2] - 1 - self.anchor_row
+            idx = pl.int_range(pl.len(), dtype=pl.Int64) + off
+            return pl.lit(ser).implode().list.get(idx, null_on_oob=True)
+        r = inner[2] - 1
+        return pl.lit(ser[r] if 0 <= r < ser.len() else None, dtype=ser.dtype)
 
     @staticmethod
     def txt(e):
@@ -432,7 +463,7 @@ class Compiler:
         return pl.when(e.cast(pl.Float64, strict=False).is_infinite().fill_null(False)) \
             .then(pl.lit("#DIV/0!")).otherwise(s_).fill_null("")
 
-    _REF = ("cell", "bracket", "name", "range")
+    _REF = ("cell", "bracket", "name", "range", "sheet")
 
     def num(self, node, blank0=True):
         """Compile an operand for arithmetic: text columns are read as numbers (bad values -> empty).
@@ -463,7 +494,37 @@ class Compiler:
             return e.fill_null(0)
         return e
 
+    def _is_temporal(self, node):
+        if node[0] == "func":
+            n = _ALIASES.get(node[1], node[1])
+            if n in ("DATE", "TODAY", "EDATE", "EOMONTH", "DATEVALUE", "NOW", "WORKDAY"):
+                return True
+            if n in ("MAX", "MIN", "LARGE", "SMALL", "INDEX", "XLOOKUP", "VLOOKUP", "IF", "MEDIAN") and node[2]:
+                return any(self._is_temporal(x) for x in node[2] if x[0] != "missing")
+        dt = self.dtype_of(node)
+        return dt is not None and dt.is_temporal()
+
+    def _date_arith(self, op, a, b):
+        """Dates are numbers of days in Excel: date + 5, date - date."""
+        ta, tb = self._is_temporal(a), self._is_temporal(b)
+        if not (ta or tb) or op not in ("+", "-"):
+            return None
+        A, B = self.c(a), self.c(b)
+        if ta and tb:
+            if op == "+":
+                raise FormulaError("Two dates cannot be added")
+            return (A - B).dt.total_seconds().cast(pl.Float64) / 86400.0
+        if ta:
+            return A + pl.duration(milliseconds=(self.num(b) * 86400000).cast(pl.Int64)) if op == "+" \
+                else A - pl.duration(milliseconds=(self.num(b) * 86400000).cast(pl.Int64))
+        if op == "-":
+            raise FormulaError("A number minus a date is not a date")
+        return B + pl.duration(milliseconds=(self.num(a) * 86400000).cast(pl.Int64))
+
     def _bin(self, op, a, b):
+        r = self._date_arith(op, a, b)
+        if r is not None:
+            return r
         if op in ("+", "-", "*", "/", "^"):
             A, B = self.num(a), self.num(b)
         elif op == "&":
@@ -571,7 +632,9 @@ class Compiler:
         """B2:D2 -> the cells B2, C2, D2 (a row, summed across like Excel); B2:D9 -> B2:B9, C2:C9, D2:D9."""
         out = []
         for a in args:
-            if a[0] == "range" and a[1] != a[2]:
+            if a[0] == "sheet" and a[2][0] == "range" and a[2][1] != a[2][2]:
+                out.extend(("sheet", a[1], x) for x in Compiler._split_block([a[2]]))
+            elif a[0] == "range" and a[1] != a[2]:
                 i0, i1 = sorted((letters_to_index(a[1]), letters_to_index(a[2])))
                 for i in range(i0, i1 + 1):
                     L = col_letter(i)
@@ -929,24 +992,43 @@ class Compiler:
         self.has_agg = True
         return arr
 
+    def _arr_keys(self, arr):
+        """Text compares without regard to case (like Excel's UNIQUE and SORT)."""
+        return arr.cast(pl.String).str.to_lowercase() if self._is_textish(arr) else arr
+
+    def _is_textish(self, arr):
+        try:
+            return pl.select(arr.head(1)).to_series().dtype == pl.String
+        except Exception:  # noqa: BLE001
+            return False
+
     def f_UNIQUE(self, a):
-        """UNIQUE(range): the distinct values, in the order they first appear (blanks left out)."""
+        """UNIQUE(range, [by_col], [exactly_once]): distinct values in order of appearance (blanks left out)."""
         self._n(a, 1, 3, "UNIQUE")
-        return self._mark(self._array(a[0]).drop_nulls().unique(maintain_order=True))
+        if a[0][0] in ("range", "sheet") and len(self._col_nodes(a[0])) > 1:
+            raise FormulaError("UNIQUE works on one column at a time (a list can only fill one column of cells)")
+        arr = self._array(a[0]).drop_nulls()
+        once = len(a) > 2 and a[2][0] in ("bool", "num") and bool(a[2][1])
+        key = self._arr_keys(arr)
+        return self._mark(arr.filter(key.is_unique() if once else key.is_first_distinct()))
 
     def f_SORT(self, a):
-        """SORT(range, [sort_index], [order]): order 1 = ascending (default), -1 = descending."""
+        """SORT(range, [sort_index], [sort_order], [by_col]): order 1 = ascending (default), -1 = descending."""
         self._n(a, 1, 4, "SORT")
         desc = False
-        if len(a) >= 3:
+        if len(a) >= 3 and a[2][0] != "missing":
             desc = float(self._lit(a[2], "SORT")) < 0
-        return self._mark(self._array(a[0]).drop_nulls().sort(descending=desc))
+        arr = self._array(a[0]).drop_nulls()
+        return self._mark(arr.sort_by(self._arr_keys(arr), descending=desc, maintain_order=True))
 
     def f_FILTER(self, a):
         """FILTER(range, condition, [if_empty]): the values of range where condition is TRUE."""
         self._n(a, 2, 3, "FILTER")
         cond = self._array(a[1])
-        return self._mark(self._array(a[0]).filter(cond.fill_null(False)))
+        out = self._array(a[0]).filter(cond.fill_null(False))
+        if len(a) == 3 and a[2][0] != "missing":
+            return self._mark(pl.when(out.len() == 0).then(self.c(a[2])).otherwise(out))
+        return self._mark(out)
 
     def f_SEQUENCE(self, a):
         """SEQUENCE(rows, [columns], [start], [step]): 1, 2, 3 … down from the formula cell."""
@@ -1019,7 +1101,16 @@ class Compiler:
     def _series_of(self, node, fname):
         """The values of a column (this sheet or another one) as a plain Series, for INDEX / MATCH."""
         if node[0] == "sheet":
-            return pl.select(self.c(node)).to_series()
+            if node[2][0] == "cell":
+                return pl.select(self.c(node)).to_series()
+            frame, other = self._other_sheet(node)
+            ser = frame.get_column(other.resolve(node[2]))
+            inner = node[2]
+            if inner[0] == "range" and inner[3]:
+                ser = ser.slice(inner[3] - 1, (inner[4] - inner[3] + 1) if inner[4] else None)
+            return ser
+        if node[0] == "func" and _ALIASES.get(node[1], node[1]) in SPILL_FUNCS:
+            return pl.select(self._array(node)).to_series()
         if self.colish(node):
             col = self.resolve(node)
             if self.frame is None:
@@ -1031,34 +1122,6 @@ class Compiler:
                 ser = ser.slice(node[3] - 1, (node[4] - node[3] + 1) if node[4] else None)
             return ser
         raise FormulaError(f"{fname}() needs a column like [Name] or A:A")
-
-    def f_MATCH(self, a):
-        """MATCH(value, column, 0): the position (1 = first row) of the value in the column; exact match."""
-        self._n(a, 2, 3, "MATCH")
-        if len(a) == 3 and self._lit(a[2], "MATCH") != 0:
-            raise FormulaError("MATCH: only exact matches are supported (use 0 as third argument)")
-        ser = self._series_of(a[1], "MATCH")
-        tbl = pl.DataFrame({"k": ser}).select(_lookup_key(pl.col("k")).alias("k")) \
-            .with_row_index("p").drop_nulls("k").unique(subset="k", keep="first")
-        self.has_agg = True
-        return _lookup_key(self.c(a[0])).replace_strict(tbl["k"], (tbl["p"] + 1).cast(pl.Int64), default=None,
-                                                        return_dtype=pl.Int64)
-
-    def f_INDEX(self, a):
-        """INDEX(column, row): the value at that position of the column (works with MATCH)."""
-        self._n(a, 2, 3, "INDEX")
-        if len(a) == 3 and not (a[2][0] == "num" and a[2][1] in (0, 1)):
-            raise FormulaError("INDEX(column, row): only one column at a time")
-        ser = self._series_of(a[0], "INDEX")
-        self.has_agg = True
-        if not self._has_row_ref(a[1]):                      # one fixed position -> one value for every row
-            k = pl.select(self.num(a[1])).item()
-            k = None if k is None else int(k)
-            return pl.lit(ser[k - 1] if k is not None and 1 <= k <= ser.len() else None)
-        idx = self.num(a[1]).cast(pl.Int64, strict=False) - 1
-        ok = idx.is_not_null() & (idx >= 0) & (idx < ser.len())
-        self.has_agg = True
-        return pl.when(ok).then(pl.lit(ser).gather(pl.when(ok).then(idx).otherwise(0))).otherwise(None)
 
     def _kth(self, a, fname, desc):
         self._n(a, 2, 2, fname)
@@ -1298,19 +1361,20 @@ class Compiler:
         return self._s(a[0]).str.strip_chars().cast(pl.Float64, strict=False)
 
     def f_TEXT(self, a):
-        self._n(a, 1, 2, "TEXT")
+        """TEXT(value, format): Excel number and date formats ("0.00", "#,##0", "0%", "dd/mm/yyyy", "hh:mm AM/PM")."""
+        self._n(a, 2, 2, "TEXT")
+        import numfmt
+        fmt = self._lit(a[1], "TEXT", str)
+        dt = self.dtype_of(a[0])
         e = self.c(a[0])
-        if len(a) == 2:
-            fmt = self._lit(a[1], "TEXT", str)
-            if re.search(r"[yd]", fmt, re.I):
-                f = fmt
-                for x, y in (("yyyy", "%Y"), ("yy", "%y"), ("dd", "%d"), ("hh", "%H"), ("ss", "%S"), ("mm", "%m")):
-                    f = re.sub(x, y, f, flags=re.I)
-                return self._as_date(a[0]).dt.strftime(f)
-            m = re.fullmatch(r"0(?:[.,](0+))?", fmt)
-            if m:
-                return e.cast(pl.Float64).round(len(m.group(1) or "")).cast(pl.String)
-        return e.cast(pl.String)
+        if dt is not None and _is_text(dt) and numfmt._is_date_fmt(numfmt._split_sections(fmt)[0]):
+            e = self._as_date(a[0])
+
+        def batch(ser):
+            u = ser.unique()
+            out = pl.Series([numfmt.format_value(v, fmt) for v in u.to_list()], dtype=pl.String)
+            return ser.replace_strict(u, out, default=None, return_dtype=pl.String)
+        return e.map_batches(batch, return_dtype=pl.String, is_elementwise=True)
 
     # ---- dates
     def _as_date(self, node):
@@ -1406,38 +1470,597 @@ class Compiler:
             res = pl.when(val.is_in(table["k"].implode())).then(res).otherwise(self.c(default_node))
         return res
 
+    # ===================================================================== lookups like Excel
+    def _key_series(self, ser):
+        """Series -> comparable keys: numbers/dates as floats, everything else as lower-case text."""
+        if ser.dtype.is_numeric() or ser.dtype.is_temporal():
+            return ser.to_physical().cast(pl.Float64), True
+        return ser.cast(pl.String).str.strip_chars().str.to_lowercase(), False
+
+    def _key_expr(self, e, numeric):
+        if numeric:
+            return e.to_physical().cast(pl.Float64) if False else e.cast(pl.Float64, strict=False)
+        return e.cast(pl.String).str.strip_chars().str.to_lowercase()
+
+    def _exact_pos(self, vnode, ser, last=False):
+        tbl = pl.DataFrame({"k": ser}).select(_lookup_key(pl.col("k")).alias("k")) \
+            .with_row_index("p").drop_nulls("k").unique(subset="k", keep="last" if last else "first")
+        self.has_agg = True
+        return _lookup_key(self.c(vnode)).replace_strict(tbl["k"], (tbl["p"] + 1).cast(pl.Int64), default=None,
+                                                         return_dtype=pl.Int64)
+
+    def _approx_pos(self, vnode, ser, larger=False):
+        """Position of the largest value <= v (or the smallest >= v when larger), like Excel's approximate match."""
+        keys, numeric = self._key_series(ser)
+        df = pl.DataFrame({"k": keys}).with_row_index("p").drop_nulls("k") \
+            .unique(subset="k", keep="first", maintain_order=True).sort("k", maintain_order=True)
+        n = df.height
+        self.has_agg = True
+        if n == 0:
+            return pl.lit(None, dtype=pl.Int64)
+        v = self._key_expr(self.c(vnode), numeric)
+        ks, ps = pl.lit(df["k"]), pl.lit(df["p"].cast(pl.Int64))
+        if larger:
+            i = ks.search_sorted(v, side="left").cast(pl.Int64)
+            return pl.when(v.is_not_null() & (i < n)).then(ps.gather(i.clip(0, n - 1)) + 1).otherwise(None)
+        i = ks.search_sorted(v, side="right").cast(pl.Int64) - 1
+        return pl.when(v.is_not_null() & (i >= 0)).then(ps.gather(i.clip(0, n - 1)) + 1).otherwise(None)
+
+    def _xmatch_pos(self, vnode, ser, match_mode=0, search_mode=1):
+        if match_mode == 0:
+            return self._exact_pos(vnode, ser, last=search_mode == -1)
+        if match_mode in (-1, 1):
+            exact = self._exact_pos(vnode, ser, last=search_mode == -1)
+            near = self._approx_pos(vnode, ser, larger=match_mode == 1)
+            return pl.coalesce([exact, near])
+        if match_mode == 2:                       # wildcards * ? ~
+            return self._wild_pos(vnode, ser)
+        raise FormulaError("match_mode must be 0, 1, -1 or 2")
+
+    def _wild_pos(self, vnode, ser):
+        import re as _re
+        lst = ser.cast(pl.String).fill_null("").to_list()
+
+        def rx(p):
+            out, i = "", 0
+            while i < len(p):
+                ch = p[i]
+                if ch == "~" and i + 1 < len(p):
+                    out += _re.escape(p[i + 1]); i += 2; continue
+                out += ".*" if ch == "*" else "." if ch == "?" else _re.escape(ch)
+                i += 1
+            return "(?is)^" + out + "$"
+        key = self.c(vnode)
+        if not self._has_row_ref(vnode):
+            val = pl.select(key.cast(pl.String)).item()
+            for i, s in enumerate(lst):
+                if val is not None and _re.match(rx(str(val)), s):
+                    return pl.lit(i + 1)
+            return pl.lit(None, dtype=pl.Int64)
+        raise FormulaError("Wildcard matching with a value from each row is not supported")
+
+    def _num_arg(self, node, default):
+        if node is None or node[0] == "missing":
+            return default
+        return int(self._lit(node, "function"))
+
+    def f_MATCH(self, a):
+        """MATCH(value, range, [0 exact | 1 largest <= value | -1 smallest >= value])."""
+        self._n(a, 2, 3, "MATCH")
+        t = self._num_arg(a[2] if len(a) > 2 else None, 1)
+        ser = self._series_of(a[1], "MATCH")
+        if t == 0:
+            return self._exact_pos(a[0], ser)
+        return self._approx_pos(a[0], ser, larger=t < 0)
+
+    def f_XMATCH(self, a):
+        """XMATCH(value, range, [match_mode], [search_mode])."""
+        self._n(a, 2, 4, "XMATCH")
+        mm = self._num_arg(a[2] if len(a) > 2 else None, 0)
+        sm = self._num_arg(a[3] if len(a) > 3 else None, 1)
+        return self._xmatch_pos(a[0], self._series_of(a[1], "XMATCH"), mm, sm)
+
+    def f_LOOKUP(self, a):
+        """LOOKUP(value, lookup_range, [result_range]): approximate match on sorted data."""
+        self._n(a, 2, 3, "LOOKUP")
+        ser = self._series_of(a[1], "LOOKUP")
+        res = self._series_of(a[2] if len(a) > 2 else a[1], "LOOKUP")
+        pos = self._approx_pos(a[0], ser)
+        return pl.when(pos.is_not_null()).then(pl.lit(res).gather((pos - 1).fill_null(0))).otherwise(None)
+
     def f_XLOOKUP(self, a):
+        """XLOOKUP(value, lookup, return, [if_not_found], [match_mode], [search_mode])."""
         self._n(a, 3, 6, "XLOOKUP")
-        if len(a) >= 5 and not (a[4][0] == "num" and a[4][1] == 0):
-            raise FormulaError("XLOOKUP: only exact matches are supported (match_mode 0)")
-        a = a[:4]
-        if a[1][0] == "sheet" or a[2][0] == "sheet":
-            if a[1][0] != "sheet" or a[2][0] != "sheet" or a[1][1].lower() != a[2][1].lower():
-                raise FormulaError("XLOOKUP: the lookup and result columns must be on the same sheet")
+        mm = self._num_arg(a[4] if len(a) > 4 else None, 0)
+        sm = self._num_arg(a[5] if len(a) > 5 else None, 1)
+        nf = a[3] if len(a) > 3 and a[3][0] != "missing" else None
+        same_sheet_fast = mm == 0 and sm == 1 and (a[1][0] == "sheet") == (a[2][0] == "sheet")
+        if same_sheet_fast and a[1][0] == "sheet" and a[1][1].lower() == a[2][1].lower() \
+                and a[1][2][0] != "cell" and a[2][2][0] != "cell":
             frame, other = self._other_sheet(a[1])
-            return self._lookup(a[0], other.resolve(a[1][2]), other.resolve(a[2][2]), a[3] if len(a) == 4 else None,
-                                frame=frame)
-        return self._lookup(a[0], self.resolve(a[1]), self.resolve(a[2]), a[3] if len(a) == 4 else None)
+            return self._lookup(a[0], other.resolve(a[1][2]), other.resolve(a[2][2]), nf, frame=frame)
+        if same_sheet_fast and a[1][0] != "sheet" and self.frame is not None and a[1][0] in ("bracket", "name") \
+                and a[2][0] in ("bracket", "name"):
+            return self._lookup(a[0], self.resolve(a[1]), self.resolve(a[2]), nf)
+        ser = self._series_of(a[1], "XLOOKUP")
+        ret = self._series_of(a[2], "XLOOKUP")
+        pos = self._xmatch_pos(a[0], ser, mm, sm)
+        if ret.len() == 0:
+            return pl.lit(None)
+        hit = pl.lit(ret).gather((pos - 1).fill_null(0).clip(0, ret.len() - 1))
+        miss = self.c(nf) if nf is not None else pl.lit(None)
+        return pl.when(pos.is_not_null()).then(hit).otherwise(miss)
 
     def f_VLOOKUP(self, a):
+        """VLOOKUP(value, table, col_index, [range_lookup]): exact with FALSE; approximate on sorted numbers otherwise."""
         self._n(a, 3, 4, "VLOOKUP")
-        rng, frame, cols = a[1], None, self.columns
-        if rng[0] == "sheet":
-            frame, other = self._other_sheet(rng)
-            rng, cols = rng[2], other.columns
-        if rng[0] != "range":
-            raise FormulaError("VLOOKUP needs a range like A:D as 2nd argument")
-        first = letters_to_index(rng[1])
+        cols = self._col_nodes(a[1])
         idx = int(self._lit(a[2], "VLOOKUP"))
-        if first + idx - 1 >= len(cols):
+        if not 1 <= idx <= len(cols):
             raise FormulaError("VLOOKUP column index is outside the range")
-        return self._lookup(a[0], cols[first], cols[first + idx - 1], frame=frame)
+        exact = len(a) > 3 and a[3][0] in ("bool", "num") and not a[3][1]
+        key_ser = self._series_of(cols[0], "VLOOKUP")
+        if not exact and (key_ser.dtype.is_numeric() or key_ser.dtype.is_temporal()):
+            res = self._series_of(cols[idx - 1], "VLOOKUP")
+            pos = self._approx_pos(a[0], key_ser)
+            return pl.when(pos.is_not_null()).then(pl.lit(res).gather((pos - 1).fill_null(0))).otherwise(None)
+        if cols[0][0] == "sheet" and cols[0][2][0] != "cell":
+            frame, other = self._other_sheet(cols[0])
+            return self._lookup(a[0], other.resolve(cols[0][2]), other.resolve(cols[idx - 1][2]), frame=frame)
+        if cols[0][0] != "sheet":
+            return self._lookup(a[0], self.resolve(cols[0]), self.resolve(cols[idx - 1]))
+        raise FormulaError("VLOOKUP needs a range like A:D as 2nd argument")
+
+    def f_HLOOKUP(self, a):
+        """HLOOKUP(value, table, row_index, [range_lookup]): the table is read across (first row = keys)."""
+        self._n(a, 3, 4, "HLOOKUP")
+        grid = self._grid_of(a[1], "HLOOKUP")
+        r = int(self._lit(a[2], "HLOOKUP"))
+        if not grid or not 1 <= r <= len(grid[0]):
+            raise FormulaError("HLOOKUP row index is outside the range")
+        keys = pl.Series([col[0] for col in grid], strict=False)
+        res = pl.Series([col[r - 1] for col in grid], strict=False)
+        exact = len(a) > 3 and a[3][0] in ("bool", "num") and not a[3][1]
+        pos = self._exact_pos(a[0], keys) if exact else self._approx_pos(a[0], keys)
+        return pl.when(pos.is_not_null()).then(pl.lit(res).gather((pos - 1).fill_null(0))).otherwise(None)
+
+    def _grid_of(self, node, fname):
+        """A rectangular range as a list of columns (each a list of values), for small lookups."""
+        cols = self._col_nodes(node)
+        return [self._series_of(c, fname).to_list() for c in cols]
+
+    def _col_nodes(self, node):
+        """A (possibly multi-column) range -> one single-column node per column (other sheets included)."""
+        if node[0] == "sheet":
+            return [("sheet", node[1], x) for x in self._col_nodes(node[2])]
+        if node[0] == "range" and node[1] != node[2]:
+            i0, i1 = sorted((letters_to_index(node[1]), letters_to_index(node[2])))
+            return [("range", col_letter(i), col_letter(i)) + tuple(node[3:]) for i in range(i0, i1 + 1)]
+        return [node]
+
+    def f_INDEX(self, a):
+        """INDEX(range, row, [column]): the value at a position of a range (several columns allowed)."""
+        self._n(a, 2, 3, "INDEX")
+        cols = self._col_nodes(a[0])
+        c = 1
+        if len(a) == 3 and a[2][0] != "missing":
+            c = int(self._lit(a[2], "INDEX"))
+        if len(cols) == 1 and c == 0:
+            c = 1
+        if not 1 <= c <= len(cols):
+            raise FormulaError("INDEX: the column number is outside the range")
+        node = cols[c - 1]
+        if a[1][0] == "num" and a[1][1] == 0:
+            return self.c(node)                       # INDEX(range, 0, c): the whole column
+        ser = self._series_of(node, "INDEX")
+        self.has_agg = True
+        if not self._has_row_ref(a[1]):
+            k = pl.select(self.num(a[1])).item()
+            k = None if k is None else int(k)
+            return pl.lit(ser[k - 1] if k is not None and 1 <= k <= ser.len() else None, dtype=ser.dtype)
+        idx = self.num(a[1]).cast(pl.Int64, strict=False) - 1
+        ok = idx.is_not_null() & (idx >= 0) & (idx < ser.len())
+        return pl.when(ok).then(pl.lit(ser).gather(pl.when(ok).then(idx).otherwise(0))).otherwise(None)
+
+    def f_ROWS(self, a):
+        self._n(a, 1, 1, "ROWS")
+        n = a[0][2] if a[0][0] == "sheet" else a[0]
+        if n[0] == "range" and n[3]:
+            return pl.lit((n[4] or n[3]) - n[3] + 1 if n[4] else self._series_of(a[0], "ROWS").len() - n[3] + 1)
+        if n[0] == "cell":
+            return pl.lit(1)
+        return pl.lit(self._series_of(self._col_nodes(a[0])[0], "ROWS").len())
+
+    def f_COLUMNS(self, a):
+        self._n(a, 1, 1, "COLUMNS")
+        return pl.lit(len(self._col_nodes(a[0])))
+
+    def f_COLUMN(self, a):
+        if a and a[0][0] in ("cell", "range", "name"):
+            n = a[0]
+            return pl.lit(letters_to_index(n[1]) + 1)
+        raise FormulaError("COLUMN(reference)")
+
+    def f_SORTBY(self, a):
+        """SORTBY(range, by_range, [order], …): the range ordered by another range."""
+        if len(a) < 2:
+            raise FormulaError("SORTBY(array, by_array, [sort_order], …)")
+        arr = self._series_of(a[0], "SORTBY")
+        by, desc = [], []
+        i = 1
+        while i < len(a):
+            by.append(self._key_series(self._series_of(a[i], "SORTBY"))[0])
+            order = a[i + 1] if i + 1 < len(a) else None
+            desc.append(bool(order is not None and order[0] in ("num", "neg") and self._lit(order, "SORTBY") < 0))
+            i += 2
+        df = pl.DataFrame({f"b{j}": s for j, s in enumerate(by)}).with_columns(pl.Series("v", arr))
+        out = df.sort([f"b{j}" for j in range(len(by))], descending=desc, maintain_order=True)["v"]
+        return self._mark(pl.lit(out))
+
+    def f_TAKE(self, a):
+        """TAKE(range, rows): the first rows (or the last ones when negative)."""
+        self._n(a, 2, 3, "TAKE")
+        ser = self._series_of(self._col_nodes(a[0])[0], "TAKE")
+        n = int(self._lit(a[1], "TAKE"))
+        return self._mark(pl.lit(ser.head(n) if n >= 0 else ser.tail(-n)))
+
+    def f_DROP(self, a):
+        self._n(a, 2, 3, "DROP")
+        ser = self._series_of(self._col_nodes(a[0])[0], "DROP")
+        n = int(self._lit(a[1], "DROP"))
+        return self._mark(pl.lit(ser.slice(n) if n >= 0 else ser.head(max(ser.len() + n, 0))))
+
+    def f_TOCOL(self, a):
+        self._n(a, 1, 3, "TOCOL")
+        parts = [self._series_of(c, "TOCOL") for c in self._col_nodes(a[0])]
+        return self._mark(pl.lit(pl.concat([p.cast(pl.String) if len({q.dtype for q in parts}) > 1 else p
+                                            for p in parts])))
+
+    # ===================================================================== errors and information
+    def f_ISNA(self, a):
+        self._n(a, 1, 1, "ISNA")
+        return self.c(a[0]).is_null()
+
+    def f_ISERROR(self, a):
+        self._n(a, 1, 1, "ISERROR")
+        e = self.c(a[0])
+        return e.is_null() | e.cast(pl.Float64, strict=False).is_infinite().fill_null(False)
+
+    def f_ISERR(self, a):
+        self._n(a, 1, 1, "ISERR")
+        return self.c(a[0]).cast(pl.Float64, strict=False).is_infinite().fill_null(False)
+
+    def f_ISEVEN(self, a): return (self._one(a, "ISEVEN").floor() % 2) == 0
+    def f_ISODD(self, a): return (self._one(a, "ISODD").floor() % 2) == 1
+
+    def f_ISLOGICAL(self, a):
+        self._n(a, 1, 1, "ISLOGICAL")
+        dt = self.dtype_of(a[0])
+        return pl.lit(dt == pl.Boolean) if dt is not None else self.c(a[0]).cast(pl.String).str.to_lowercase().is_in(["true", "false"])
+
+    def f_ISNONTEXT(self, a): return ~self.f_ISTEXT(a)
+    def f_N(self, a): return self.num(a[0]).fill_null(0)
+    def f_T(self, a): return self._s(a[0]).fill_null("")
+    def f_TRUE(self, a): return pl.lit(True)
+    def f_FALSE(self, a): return pl.lit(False)
+
+    # ===================================================================== math
+    def f_SUMSQ(self, a):
+        parts = [self.num(x, False).pow(2) for x in self._split_block(a)]
+        self.has_agg = True
+        return self._scalar(reduce(lambda x, y: x + y, [p.sum() for p in parts]))
+
+    def f_MROUND(self, a):
+        self._n(a, 2, 2, "MROUND")
+        m = self.num(a[1])
+        return (self.num(a[0]) / m).round(0) * m
+
+    def f_EVEN(self, a):
+        e = self._one(a, "EVEN")
+        return e.sign() * (e.abs() / 2).ceil() * 2
+
+    def f_ODD(self, a):
+        e = self._one(a, "ODD")
+        return pl.when(e < 0).then(-(((e.abs() - 1) / 2).ceil() * 2 + 1)).otherwise(((e - 1) / 2).ceil().clip(lower_bound=0) * 2 + 1)
+
+    def f_FACT(self, a):
+        return self._one(a, "FACT").map_elements(lambda v: float(math.factorial(int(v))) if v is not None and v >= 0 else None,
+                                                  return_dtype=pl.Float64)
+
+    def f_QUOTIENT(self, a):
+        self._n(a, 2, 2, "QUOTIENT")
+        q = self.num(a[0]) / self.num(a[1])
+        return q.sign() * q.abs().floor()
+
+    def f_GCD(self, a):
+        parts = [self.num(x) for x in a]
+        return reduce(lambda x, y: pl.struct([x, y]).map_elements(
+            lambda s: float(math.gcd(int(s["a"] or 0), int(s["b"] or 0))), return_dtype=pl.Float64), parts) if False else \
+            self._fold2(parts, lambda p, q: math.gcd(int(p), int(q)))
+
+    def f_LCM(self, a):
+        return self._fold2([self.num(x) for x in a], lambda p, q: abs(int(p) * int(q)) // math.gcd(int(p), int(q)) if p and q else 0)
+
+    def _fold2(self, parts, fn):
+        out = parts[0]
+        for q in parts[1:]:
+            out = pl.struct([out.alias("p"), q.alias("q")]).map_elements(
+                lambda s, fn=fn: float(fn(s["p"], s["q"])) if s["p"] is not None and s["q"] is not None else None,
+                return_dtype=pl.Float64)
+        return out
+
+    def f_SIN(self, a): return self._one(a, "SIN").sin()
+    def f_COS(self, a): return self._one(a, "COS").cos()
+    def f_TAN(self, a): return self._one(a, "TAN").tan()
+    def f_ASIN(self, a): return self._one(a, "ASIN").arcsin()
+    def f_ACOS(self, a): return self._one(a, "ACOS").arccos()
+    def f_ATAN(self, a): return self._one(a, "ATAN").arctan()
+    def f_SINH(self, a): return self._one(a, "SINH").sinh()
+    def f_COSH(self, a): return self._one(a, "COSH").cosh()
+    def f_TANH(self, a): return self._one(a, "TANH").tanh()
+    def f_DEGREES(self, a): return self._one(a, "DEGREES") * (180.0 / math.pi)
+    def f_RADIANS(self, a): return self._one(a, "RADIANS") * (math.pi / 180.0)
+
+    def f_ATAN2(self, a):
+        self._n(a, 2, 2, "ATAN2")
+        return pl.struct([self.num(a[1]).alias("x"), self.num(a[0]).alias("y")]).map_batches(
+            lambda s: pl.Series([math.atan2(r["y"], r["x"]) if r["x"] is not None and r["y"] is not None else None
+                                 for r in s.to_list()], dtype=pl.Float64), return_dtype=pl.Float64)
+
+    def f_RAND(self, a):
+        return pl.int_range(pl.len()).map_batches(lambda s: pl.Series(__import__("numpy_free_random").rand(s.len())),
+                                                  return_dtype=pl.Float64) if False else \
+            pl.int_range(pl.len()).map_batches(lambda s: pl.Series([_random.random() for _ in range(s.len())]),
+                                               return_dtype=pl.Float64)
+
+    def f_RANDBETWEEN(self, a):
+        self._n(a, 2, 2, "RANDBETWEEN")
+        lo, hi = int(self._lit(a[0], "RANDBETWEEN")), int(self._lit(a[1], "RANDBETWEEN"))
+        return pl.int_range(pl.len()).map_batches(lambda s: pl.Series([_random.randint(lo, hi) for _ in range(s.len())]),
+                                                  return_dtype=pl.Int64)
+
+    def f_CEILING_MATH(self, a): return self.f_CEILING(a[:2])
+    def f_FLOOR_MATH(self, a): return self.f_FLOOR(a[:2])
+
+    # ===================================================================== statistics
+    def f_STDEV_P(self, a): return self._stat(a, "STDEV.P", lambda e: e.std(ddof=0))
+    f_STDEVP = f_STDEV_P
+    def f_VAR_P(self, a): return self._stat(a, "VAR.P", lambda e: e.var(ddof=0))
+    f_VARP = f_VAR_P
+    def f_STDEVA(self, a): return self._stat(a, "STDEVA", lambda e: e.std())
+    def f_AVERAGEA(self, a): return self._stat(a, "AVERAGEA", lambda e: e.mean())
+    def f_MAXA(self, a): return self._stat(a, "MAXA", lambda e: e.max())
+    def f_MINA(self, a): return self._stat(a, "MINA", lambda e: e.min())
+    def f_GEOMEAN(self, a): return self._stat(a, "GEOMEAN", lambda e: e.log().mean().exp())
+    def f_HARMEAN(self, a): return self._stat(a, "HARMEAN", lambda e: pl.lit(1.0) / (pl.lit(1.0) / e).mean())
+    def f_AVEDEV(self, a): return self._stat(a, "AVEDEV", lambda e: (e - e.mean()).abs().mean())
+    def f_DEVSQ(self, a): return self._stat(a, "DEVSQ", lambda e: ((e - e.mean()) ** 2).sum())
+    def f_MODE(self, a): return self._stat(a, "MODE", lambda e: e.mode().first())
+    f_MODE_SNGL = f_MODE
+    def f_PERCENTILE_INC(self, a): return self.f_PERCENTILE(a)
+    def f_QUARTILE_INC(self, a): return self.f_QUARTILE(a)
+    def f_PERCENTRANK(self, a): return self._percentrank(a)
+
+    def _stat(self, a, fname, fn):
+        if not a:
+            raise FormulaError(f"{fname}() needs at least one argument")
+        parts = [self.num(x, False) for x in self._split_block(a)]
+        self.has_agg = True
+        e = parts[0] if len(parts) == 1 else pl.concat_list(parts).explode()
+        return self._scalar(fn(e.drop_nulls()))
+
+    def _percentrank(self, a):
+        self._n(a, 2, 3, "PERCENTRANK")
+        ser = pl.select(self.num(a[0], False).drop_nulls().sort()).to_series()
+        n = ser.len()
+        v = self.num(a[1])
+        self.has_agg = True
+        lo = pl.lit(ser).search_sorted(v, side="left").cast(pl.Float64)
+        return (lo / (n - 1)).round(3)
+
+    def _pair(self, a, fname):
+        self._n(a, 2, 2, fname)
+        y = pl.select(self.num(a[0], False)).to_series().cast(pl.Float64)
+        x = pl.select(self.num(a[1], False)).to_series().cast(pl.Float64)
+        df = pl.DataFrame({"y": y, "x": x}).drop_nulls()
+        return df["y"], df["x"]
+
+    def f_CORREL(self, a):
+        y, x = self._pair(a, "CORREL")
+        self.has_agg = True
+        return pl.lit(pl.DataFrame({"y": y, "x": x}).select(pl.corr("y", "x")).item())
+
+    def f_SLOPE(self, a):
+        y, x = self._pair(a, "SLOPE")
+        self.has_agg = True
+        return pl.lit(pl.DataFrame({"y": y, "x": x}).select(pl.cov("y", "x") / pl.col("x").var()).item())
+
+    def f_INTERCEPT(self, a):
+        y, x = self._pair(a, "INTERCEPT")
+        self.has_agg = True
+        b = pl.DataFrame({"y": y, "x": x}).select(pl.cov("y", "x") / pl.col("x").var()).item()
+        return pl.lit(y.mean() - b * x.mean())
+
+    def f_FORECAST(self, a):
+        self._n(a, 3, 3, "FORECAST")
+        y, x = self._pair(a[1:], "FORECAST")
+        b = pl.DataFrame({"y": y, "x": x}).select(pl.cov("y", "x") / pl.col("x").var()).item()
+        self.has_agg = True
+        return (y.mean() - b * x.mean()) + b * self.num(a[0])
+
+    f_FORECAST_LINEAR = f_FORECAST
+
+    # ===================================================================== text
+    def f_CHAR(self, a):
+        return self._one(a, "CHAR").map_elements(lambda v: chr(int(v)) if v is not None and 1 <= v < 1114112 else None,
+                                                 return_dtype=pl.String)
+
+    f_UNICHAR = f_CHAR
+
+    def f_CODE(self, a):
+        self._n(a, 1, 1, "CODE")
+        return self._s(a[0]).map_elements(lambda s: ord(s[0]) if s else None, return_dtype=pl.Int64)
+
+    f_UNICODE = f_CODE
+
+    def f_REPT(self, a):
+        self._n(a, 2, 2, "REPT")
+        t = self._s(a[0])
+        n = self.num(a[1]).cast(pl.Int64, strict=False)
+        return pl.struct([t.alias("t"), n.alias("n")]).map_elements(
+            lambda s: s["t"] * s["n"] if s["t"] is not None and s["n"] is not None and s["n"] >= 0 else None,
+            return_dtype=pl.String)
+
+    def f_REPLACE(self, a):
+        """REPLACE(text, start, count, new_text)."""
+        self._n(a, 4, 4, "REPLACE")
+        st = self.num(a[1]).cast(pl.Int64, strict=False)
+        n = self.num(a[2]).cast(pl.Int64, strict=False)
+        t = self._s(a[0])
+        return pl.concat_str([t.str.head(st - 1), self._s(a[3]), t.str.slice(st - 1 + n)])
+
+    def f_CLEAN(self, a):
+        self._n(a, 1, 1, "CLEAN")
+        return self._s(a[0]).str.replace_all(r"[\x00-\x1f]", "")
+
+    def f_NUMBERVALUE(self, a):
+        self._n(a, 1, 3, "NUMBERVALUE")
+        dec = self._lit(a[1], "NUMBERVALUE", str) if len(a) > 1 and a[1][0] != "missing" else "."
+        grp = self._lit(a[2], "NUMBERVALUE", str) if len(a) > 2 and a[2][0] != "missing" else ","
+        return self._s(a[0]).str.replace_all(grp, "", literal=True).str.replace_all(dec, ".", literal=True) \
+            .str.strip_chars().cast(pl.Float64, strict=False)
+
+    def f_FIXED(self, a):
+        self._n(a, 1, 3, "FIXED")
+        d = int(self._lit(a[1], "FIXED")) if len(a) > 1 else 2
+        nocomma = len(a) > 2 and a[2][0] == "bool" and a[2][1]
+        fmt = ("{:." + str(max(d, 0)) + "f}") if nocomma else ("{:,." + str(max(d, 0)) + "f}")
+        return self.num(a[0]).map_elements(lambda v: fmt.format(round(v, d)) if v is not None else None,
+                                           return_dtype=pl.String)
+
+    def f_DOLLAR(self, a):
+        self._n(a, 1, 2, "DOLLAR")
+        d = int(self._lit(a[1], "DOLLAR")) if len(a) > 1 else 2
+        return self.num(a[0]).map_elements(
+            lambda v: (("-" if v < 0 else "") + "$" + f"{abs(round(v, d)):,.{max(d, 0)}f}") if v is not None else None,
+            return_dtype=pl.String)
+
+    # ===================================================================== dates
+    def f_TIME(self, a):
+        self._n(a, 3, 3, "TIME")
+        return (self.num(a[0]) * 3600 + self.num(a[1]) * 60 + self.num(a[2])) / 86400.0
+
+    def f_ISOWEEKNUM(self, a):
+        self._n(a, 1, 1, "ISOWEEKNUM")
+        return self._as_date(a[0]).dt.week()
+
+    def f_YEARFRAC(self, a):
+        """YEARFRAC(start, end, [basis]): basis 0/4 = 30/360, 1/2/3 = actual days / 365.25|360|365."""
+        self._n(a, 2, 3, "YEARFRAC")
+        basis = int(self._lit(a[2], "YEARFRAC")) if len(a) > 2 else 0
+        s, e = self._as_date(a[0]), self._as_date(a[1])
+        days = (e - s).dt.total_days().abs().cast(pl.Float64)
+        if basis in (1,):
+            return days / 365.25
+        if basis == 2:
+            return days / 360.0
+        if basis == 3:
+            return days / 365.0
+        d1, d2 = s.dt.day().clip(upper_bound=30), e.dt.day().clip(upper_bound=30)
+        d360 = (e.dt.year() - s.dt.year()) * 360 + (e.dt.month() - s.dt.month()) * 30 + (d2 - d1)
+        return d360.abs().cast(pl.Float64) / 360.0
+
+    def f_WORKDAY(self, a):
+        """WORKDAY(start, days): the date `days` working days (Mon-Fri) from start."""
+        self._n(a, 2, 3, "WORKDAY")
+        return pl.struct([self._as_date(a[0]).cast(pl.Date).alias("s"), self.num(a[1]).cast(pl.Int64, strict=False).alias("n")]) \
+            .map_elements(lambda r: _workday(r["s"], r["n"]), return_dtype=pl.Date)
+
+    def f_NETWORKDAYS(self, a):
+        """NETWORKDAYS(start, end): working days (Mon-Fri) between two dates, both included."""
+        self._n(a, 2, 3, "NETWORKDAYS")
+        return pl.struct([self._as_date(a[0]).cast(pl.Date).alias("s"), self._as_date(a[1]).cast(pl.Date).alias("e")]) \
+            .map_elements(lambda r: _networkdays(r["s"], r["e"]), return_dtype=pl.Int64)
+
+    # ===================================================================== finance
+    def f_PMT(self, a):
+        """PMT(rate, nper, pv, [fv], [type])."""
+        self._n(a, 3, 5, "PMT")
+        r, n, pv = self.num(a[0]), self.num(a[1]), self.num(a[2])
+        fv = self.num(a[3]) if len(a) > 3 and a[3][0] != "missing" else pl.lit(0.0)
+        t = self.num(a[4]) if len(a) > 4 and a[4][0] != "missing" else pl.lit(0.0)
+        f = (1 + r).pow(n)
+        return pl.when(r == 0).then(-(pv + fv) / n).otherwise(-(r * (pv * f + fv)) / ((1 + r * t) * (f - 1)))
+
+    def f_FV(self, a):
+        """FV(rate, nper, pmt, [pv], [type])."""
+        self._n(a, 3, 5, "FV")
+        r, n, p = self.num(a[0]), self.num(a[1]), self.num(a[2])
+        pv = self.num(a[3]) if len(a) > 3 and a[3][0] != "missing" else pl.lit(0.0)
+        t = self.num(a[4]) if len(a) > 4 and a[4][0] != "missing" else pl.lit(0.0)
+        f = (1 + r).pow(n)
+        return pl.when(r == 0).then(-(pv + p * n)).otherwise(-(pv * f + p * (1 + r * t) * (f - 1) / r))
+
+    def f_PV(self, a):
+        """PV(rate, nper, pmt, [fv], [type])."""
+        self._n(a, 3, 5, "PV")
+        r, n, p = self.num(a[0]), self.num(a[1]), self.num(a[2])
+        fv = self.num(a[3]) if len(a) > 3 and a[3][0] != "missing" else pl.lit(0.0)
+        t = self.num(a[4]) if len(a) > 4 and a[4][0] != "missing" else pl.lit(0.0)
+        f = (1 + r).pow(n)
+        return pl.when(r == 0).then(-(fv + p * n)).otherwise(-(fv + p * (1 + r * t) * (f - 1) / r) / f)
+
+    def f_NPER(self, a):
+        """NPER(rate, pmt, pv, [fv], [type])."""
+        self._n(a, 3, 5, "NPER")
+        r, p, pv = self.num(a[0]), self.num(a[1]), self.num(a[2])
+        fv = self.num(a[3]) if len(a) > 3 and a[3][0] != "missing" else pl.lit(0.0)
+        t = self.num(a[4]) if len(a) > 4 and a[4][0] != "missing" else pl.lit(0.0)
+        k = p * (1 + r * t)
+        return pl.when(r == 0).then(-(pv + fv) / p).otherwise(((k - fv * r) / (k + pv * r)).log() / (1 + r).log())
+
+    def f_NPV(self, a):
+        """NPV(rate, value1, [value2], …): values may be a column."""
+        if len(a) < 2:
+            raise FormulaError("NPV(rate, value1, …)")
+        rate = float(pl.select(self.num(a[0])).item())
+        vals = []
+        for x in a[1:]:
+            vals += [v for v in pl.select(self.num(x, False)).to_series().to_list() if v is not None] \
+                if x[0] in ("range", "sheet", "bracket", "name") else [pl.select(self.num(x)).item()]
+        self.has_agg = True
+        return pl.lit(sum(v / (1 + rate) ** (i + 1) for i, v in enumerate(vals)))
+
+    def f_IRR(self, a):
+        """IRR(values, [guess])."""
+        self._n(a, 1, 2, "IRR")
+        vals = [v for v in pl.select(self.num(a[0], False)).to_series().to_list() if v is not None]
+        guess = float(self._lit(a[1], "IRR")) if len(a) > 1 else 0.1
+        self.has_agg = True
+        r = guess
+        try:
+            for _ in range(200):
+                f = sum(v / (1 + r) ** i for i, v in enumerate(vals))
+                d = sum(-i * v / (1 + r) ** (i + 1) for i, v in enumerate(vals))
+                if d == 0:
+                    return pl.lit(None, dtype=pl.Float64)
+                nr = r - f / d
+                if abs(nr - r) < 1e-12:
+                    r = nr
+                    break
+                r = nr
+            else:
+                return pl.lit(None, dtype=pl.Float64)
+        except (OverflowError, ZeroDivisionError):
+            return pl.lit(None, dtype=pl.Float64)
+        return pl.lit(r)
 
 
-SPILL_FUNCS = ("UNIQUE", "SORT", "FILTER", "SEQUENCE")
+
+SPILL_FUNCS = ("UNIQUE", "SORT", "FILTER", "SEQUENCE", "SORTBY", "TAKE", "DROP", "TOCOL")
 SHEET_NAMES = None       # set by the window: () -> list of open sheet names (for the error message)
 SHEET_LOOKUP = None      # set by the window: sheet name -> open document (for 'Sheet'!A:A in lookups)
-_SPILL_RE = re.compile(r"^\s*=?\s*[+]?\s*(UNIQUE|SORT|FILTER|SEQUENCE|UNICOS|ÚNICOS|ORDENAR|FILTRAR|SECUENCIA)\s*\(", re.I)
+_SPILL_RE = re.compile(r"^\s*=?\s*[+]?\s*(UNIQUE|SORT|FILTER|SEQUENCE|SORTBY|TAKE|DROP|TOCOL)\s*\(", re.I)
 
 
 def is_spill_formula(text) -> bool:
@@ -1469,7 +2092,7 @@ def compile_formula(text, columns, schema, rid_col, cell_lookup=None, frame=None
 
 
 FUNCTION_HELP = """\
-FORMULA REFERENCE  (also accepts Spanish names: SUMA, SI, BUSCARV, CONTAR.SI ...)
+FORMULA REFERENCE
 
 References
   [Column Name]  Price   C   A:A   A2:A100   C15 (one cell)   ; or , between arguments
@@ -1498,6 +2121,9 @@ Dates
 Lookup
   XLOOKUP(value, [KeyCol], [ResultCol], if_not_found)   VLOOKUP(value, A:D, 3)
   Other open sheets:  XLOOKUP([SKU], Prices![SKU], Prices![Price])   VLOOKUP([SKU], 'Price list'!A:C, 3)
+  XLOOKUP / XMATCH / MATCH support match modes (exact, next smaller, next larger); LOOKUP, HLOOKUP, INDEX(range, row, col)
+  Every function accepts other sheets:  =SUM(Sales!C:C)  =Sales!B2  =UNIQUE(Sales!A:A)  =SORT(Sales![City])  =INDEX(Sales!A1:C9, 2, 3)
+  Lists (spill):  UNIQUE SORT SORTBY FILTER SEQUENCE TAKE DROP TOCOL – text compares without regard to case like Excel
   Keys match like Excel: capitals, spaces at the ends and 1 / 1.0 make no difference.
   ROW()   CHOOSE   SWITCH   RANK([Sales], [Sales])   SEQUENCE(10)   TEXTBEFORE([Email], "@")   TEXTAFTER
 Lists that fill the cells below (dynamic arrays)

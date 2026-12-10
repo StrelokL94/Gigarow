@@ -201,10 +201,6 @@ class SheetWidget(QWidget):
 
 # =========================================================================== dialogs
 def _help():
-    from i18n import LANG
-    if LANG == "es":
-        from i18n import HELP_ES
-        return HELP_ES
     return FUNCTION_HELP
 
 
@@ -729,9 +725,6 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Settings")
         self.resize(560, 380)
         form = QFormLayout(self)
-        self.lang = QComboBox()
-        self.lang.addItems(["System language", "English", "Español"])
-        self.lang.setCurrentIndex({"system": 0, "en": 1, "es": 2}.get(st.value("language", "system"), 0))
         self.theme = QComboBox()
         self.theme.addItems(["Light", "Dark"])
         self.theme.setCurrentIndex(1 if st.value("theme", "light") == "dark" else 0)
@@ -755,7 +748,6 @@ class SettingsDialog(QDialog):
         clear.clicked.connect(self.clear_cache)
         self.updates = QCheckBox("Check for updates once a day")
         self.updates.setChecked(st.value("check_updates", "true") != "false")
-        form.addRow("Language:", self.lang)
         form.addRow("Theme:", self.theme)
         form.addRow("CPU threads:", self.threads)
         form.addRow("Large-file mode:", self.large)
@@ -799,7 +791,6 @@ class SettingsDialog(QDialog):
 
     def accept(self):
         st = self.main.settings
-        st.setValue("language", ["system", "en", "es"][self.lang.currentIndex()])
         st.setValue("theme", "dark" if self.theme.currentIndex() else "light")
         st.setValue("threads", self.threads.currentIndex())
         st.setValue("large_threshold_gb", [0, 1, 2, 5][self.large.currentIndex()])
@@ -2385,8 +2376,6 @@ class MainWindow(QMainWindow):
         if not s or not s.doc.n_rows:
             return
         name = F_display(fn)
-        sep = ";" if __import__("i18n").LANG == "es" else ","
-        _ = sep
         r0, c0, r1, c1 = s.block()
         g = s.grid
         if g.mode == "cells" and r1 > r0 and r1 + 1 < s.doc.n_rows:
@@ -3724,12 +3713,7 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle("Formula reference")
         dlg.resize(760, 640)
         lay = QVBoxLayout(dlg)
-        from i18n import LANG
-        if LANG == "es":
-            from i18n import HELP_ES
-            t = QPlainTextEdit(HELP_ES)
-        else:
-            t = QPlainTextEdit(FUNCTION_HELP + """
+        t = QPlainTextEdit(FUNCTION_HELP + """
 WORKING LIKE EXCEL
   • Type in any cell; a formula starts with =. While typing a formula, click cells (or use the
     arrow keys) to insert references; drag to insert a range. F4 cycles A1 → $A$1 → A$1 → $A1.
@@ -3863,10 +3847,6 @@ def _selftest(app):
             big.set_sort([("Dbl", False)])
             assert big.n_rows == doc.total_rows and big.get_block(0, 5)[0]
             big.close()
-        import i18n
-        i18n.set_language("es")
-        assert i18n.tr("Sort A → Z") != "Sort A → Z"
-        i18n.set_language("en")
         w = MainWindow()
         s = w.add_doc(doc)
         s.grid.set_selection((0, 0))
@@ -3899,12 +3879,7 @@ def main(app=None, splash=None):
         app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     st = QSettings(APP_ID, APP_ID)
-    import i18n
-    from PySide6.QtCore import QLocale
-    lang = st.value("language", "system") or "system"
-    i18n.set_language(QLocale.system().name() if lang == "system" else lang)
     apply_theme(app, st.value("theme", "light"))
-    i18n.install(app)
     if "--selftest" in sys.argv:
         os.environ["GR_NO_RECOVERY"] = "1"
         sys.exit(_selftest(app))

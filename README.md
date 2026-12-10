@@ -33,7 +33,7 @@ Python 3.10 – 3.13.
   formula), coloured reference highlights, function autocomplete + argument tips, Insert Function dialog
 - **Fill handle** (drag or double-click), Ctrl+D / Ctrl+R / Ctrl+Enter, series (numbers, dates, months,
   weekdays, Item 1…), copy/paste that adjusts references, paste values, AutoSum, undo/redo
-- 90+ Excel functions (English and Spanish names), live **formula columns**, single-cell formulas
+- 190+ Excel functions (lookups with match modes, UNIQUE/SORT/FILTER lists, TEXT formats, finance, statistics), all of them working across sheets (`Sheet2!A:A`, `Sheet2!C5`, `Sheet2!A1:C9`), live **formula columns**, single-cell formulas
 - **Excel-style AutoFilter**: ▾ button on every column header with sort, value check boxes (search, Select all,
   Blanks), Text / Number / Date filters (contains, begins with, between, Top 10, above average, this month…),
   filters on several columns combined; Advanced filter with a formula
@@ -73,7 +73,7 @@ Python 3.10 – 3.13.
 - **Recipes**: every column/filter/sort step is recorded; save it and replay it on next month's file
 - **Excel**: open .xlsx/.xls/.ods (every sheet as a tab); save as .xlsx (split over several sheets past 1,048,576 rows)
 - Auto-detects separator and encoding (UTF-8 / Windows-1252); saves CSV, "CSV for Excel", TSV, Parquet, XLSX
-- **English and Spanish interface** (follows Windows, or choose in Settings); light and dark theme
+- Light and dark theme
 - Settings: language, theme, CPU threads, when to use large-file mode, cache folder
 - Crash dialog with "Copy details", log files, optional daily update check
 
@@ -101,7 +101,7 @@ deleted when the tab closes; leftovers of a crash are removed after a day.
 ## Build for Windows
 Push a tag such as `v1.2.0` to GitHub. The workflow in `.github/workflows/build-windows.yml` runs the tests,
 builds with PyInstaller, runs a self-test on the exe and attaches the results to the release:
-- `Gigarow-<version>-Setup.exe` (Inno Setup, English + Spanish, optional "Open with" for .csv/.tsv/.parquet)
+- `Gigarow-<version>-Setup.exe` (Inno Setup, optional "Open with" for .csv/.tsv/.parquet)
 - `Gigarow.msix` for the Microsoft Store (fill in the Partner Center identity in `packaging/msix/AppxManifest.xml` first)
 
 On your own PC: double-click `build_exe_windows.bat` (it finds or installs a suitable Python, builds the
@@ -140,7 +140,6 @@ tests before sending a pull request.
 | `excel_io.py` | Excel import/export |
 | `project.py` | .gigarow project files |
 | `recipes.py`, `batch.py` | record and replay steps, scheduled runs |
-| `i18n.py` | Spanish interface |
 | `crash.py` | logging and crash dialog |
 | `version.py` | name, version, URLs |
 | `packaging/` | PyInstaller spec, Inno Setup script, MSIX manifest |

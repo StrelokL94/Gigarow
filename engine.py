@@ -29,8 +29,8 @@ from cellrefs import has_relative_rows, remap_columns, shared_key, shift_formula
 RID = "__rid__"
 MAX_UNDO = 30
 
-TRUE_WORDS = {"true", "1", "yes", "y", "si", "sí", "verdadero", "x"}
-FALSE_WORDS = {"false", "0", "no", "n", "falso"}
+TRUE_WORDS = {"true", "1", "yes", "y", "x"}
+FALSE_WORDS = {"false", "0", "no", "n"}
 
 TYPE_CHOICES = ["Text", "Integer", "Decimal", "Decimal (comma: 1.234,56)", "Date", "Datetime", "Boolean"]
 

@@ -35,7 +35,6 @@ def format_number(text: str, fmt: dict | None) -> str:
         v = float(text.replace(",", ""))
     except ValueError:
         return text
-    from i18n import LANG
     k, dec = fmt.get("kind"), int(fmt.get("dec", 2))
     if k == "percent":
         s = f"{v * 100:,.{dec}f}"
@@ -43,10 +42,8 @@ def format_number(text: str, fmt: dict | None) -> str:
         return f"{v:.{dec}E}"
     else:
         s = f"{v:,.{dec}f}" if fmt.get("sep", True) else f"{v:.{dec}f}"
-    if LANG == "es":
-        s = s.replace(",", "\0").replace(".", ",").replace("\0", ".")
     if k == "percent":
-        return s + " %" if LANG == "es" else s + "%"
+        return s + "%"
     if k == "currency":
         sym = fmt.get("sym", "€")
         return f"{s} {sym}" if sym == "€" else f"{sym}{s}" if not s.startswith("-") else f"-{sym}{s[1:]}"
