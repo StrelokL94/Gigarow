@@ -104,6 +104,8 @@ class SheetWidget(QWidget):
         self.main, self.doc = main, doc
         self.grid = GridView(self)
         self.table = self.grid
+        if getattr(main, "summary_row", False):
+            self.grid.set_summary_row(True)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.addWidget(self.grid)
@@ -224,6 +226,8 @@ class FormulaDialog(QDialog):
         self.name = QLineEdit(name or self._free_name())
         self.formula = QLineEdit(formula or "=")
         self.formula.setFont(QFont("Consolas", 11))
+        self.assist = FormulaAssist(self.formula)
+        self.assist.columns_fn = lambda: list(doc.columns)
         self.overwrite = QCheckBox("Replace the existing column if it has this name")
         self.overwrite.setChecked(overwrite)
         form.addRow("Column name:", self.name)
@@ -247,6 +251,10 @@ class FormulaDialog(QDialog):
         self.out.setFont(QFont("Consolas", 9))
         self.out.setPlainText(_help())
         lay.addWidget(self.out, 1)
+        tipl = QLabel("Tip: type [ or the first letters of a column name to see the column suggestions; "
+                      "Enter or Tab picks one. Also works for functions and other open sheets.")
+        tipl.setWordWrap(True)
+        lay.addWidget(tipl)
         lay.addWidget(QLabel("The formula is computed for every row at once using all CPU cores, "
                              "and recalculates when you edit the data."))
         lay.addWidget(_buttons(self, "Create column"))
@@ -892,6 +900,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings(APP_ID, APP_ID)
         self.zoom = float(self.settings.value("zoom", 1.0) or 1.0)
         self.autofilter = self.settings.value("autofilter", "true") != "false"
+        self.summary_row = self.settings.value("summary_row", "false") == "true"
         from getdata import GetData
         self.getdata = GetData(self)
         icon = os.path.join(HERE, "assets", "icon.png")
@@ -928,6 +937,11 @@ class MainWindow(QMainWindow):
         self.fb_ok.clicked.connect(lambda: self.formula_bar_enter(move=None))
         self.fb_fx.clicked.connect(lambda: self.insert_function())
         self.formula_bar = FormulaBar(self)
+        FormulaAssist.columns_fn = staticmethod(lambda: (self.sheet().doc.columns if self.sheet() else []))
+        FormulaAssist.sheets_fn = staticmethod(lambda: [self.tabs.widget(i).doc.title for i in range(self.tabs.count())
+                                                        if self.tabs.widget(i) is not self.sheet()])
+        FormulaAssist.sheet_cols_fn = staticmethod(
+            lambda n: (self.find_sheet_doc(n).columns if self.find_sheet_doc(n) else []))
         self.formula_bar.setFont(QFont("Consolas" if os.name == "nt" else "Monospace", 10))
         bar.addWidget(self.name_box)
         bar.addSpacing(4)
@@ -996,6 +1010,7 @@ class MainWindow(QMainWindow):
 
         import formula as _formula
         _formula.SHEET_LOOKUP = self.find_sheet_doc
+        _formula.SHEET_NAMES = lambda: [self.tabs.widget(i).doc.title for i in range(self.tabs.count())]
         self._autosave_timer = QTimer(self)
         self._autosave_timer.timeout.connect(self.autosave)
         self._autosave_timer.start(4 * 60 * 1000)
@@ -1148,6 +1163,12 @@ class MainWindow(QMainWindow):
         A("pivot", "PivotTable…", self.pivot_designer, icon="table-properties")
         A("profile", "Column profile", self.toggle_profile, "Ctrl+Alt+P", icon="panel-right", checkable=True,
           tip="Panel with blanks, distinct values, statistics and the most frequent values of the selected column")
+        A("summary_row", "Summary row", self.toggle_summary_row, icon="sigma", checkable=True,
+          tip="A row under the column headers with Sum, Average, Min, Max or Count of the shown rows. "
+              "Click a cell of that row to choose the function.")
+        self.actions["summary_row"].blockSignals(True)
+        self.actions["summary_row"].setChecked(self.summary_row)
+        self.actions["summary_row"].blockSignals(False)
         A("save_project", "Save project (all sheets, formulas, formats)…", lambda: self.save_project(), icon="file-archive")
         A("pdf", "Export to PDF / Print…", self.export_pdf, "Ctrl+P", icon="printer")
         A("schedule", "Schedule a recipe…", self.schedule_recipe, icon="calendar-clock")
@@ -1322,6 +1343,7 @@ class MainWindow(QMainWindow):
         g.small(a["adv_filter"]); g.end_column()
         g = p.group(tr("Data tools"))
         g.large(a["profile"], text=tr("Column\nprofile"))
+        g.large(a["summary_row"], text=tr("Summary\nrow"))
         g.small(a["change_type"]); g.small(a["col_stats"]); g.small(a["filter_value"], text=tr("Filter by value")); g.end_column()
         g = p.group(tr("Analysis"))
         g.large(a["pivot"]); g.large(a["chart"]); g.small(a["group"], text=tr("Group by")); g.small(a["compare"], text=tr("Compare"))
@@ -1999,15 +2021,21 @@ class MainWindow(QMainWindow):
         s.grid.viewport().update()
 
     def find_sheet_doc(self, name):
-        """'Sheet name'!A:A in a formula: the open sheet with that tab name (with or without extension)."""
+        """'Sheet name'!A:A in a formula: the open sheet with that tab name (with or without extension; for
+        Excel sheets also just the sheet name, e.g. Prices! for the tab 'book.xlsx – Prices')."""
         import analysis
         want = name.strip().lower()
-        for i in range(self.tabs.count()):
-            d = self.tabs.widget(i).doc
+        tabs = [self.tabs.widget(i).doc for i in range(self.tabs.count())]
+        for d in tabs:
             t = d.title.lower()
             if want in (t, os.path.splitext(t)[0], analysis.table_name(d.title, set())):
                 return d
-        return None
+        hits = []
+        for d in tabs:
+            tail = re.split(r"\s[–-]\s", d.title.lower())[-1].strip()
+            if want in (tail, os.path.splitext(tail)[0]):
+                hits.append(d)
+        return hits[0] if len(hits) == 1 else None
 
     # ---- extras
     def apply_custom_shortcuts(self):
@@ -2571,6 +2599,7 @@ class MainWindow(QMainWindow):
         sh.doc.col_formats = dict(g.formats)
         g.frozen_cols = int(state.get("frozen_cols") or 0)
         g.hidden = set(state.get("hidden") or [])
+        g.summary = dict(state.get("summary") or {})
         sh.doc.cond_formats = list(state.get("cond") or [])
         sh._sized = True
         g.invalidate()
@@ -2727,6 +2756,14 @@ class MainWindow(QMainWindow):
                 text = ""
             s.doc.col_filters = {}
             self._doc_task("Filtering…", lambda: s.doc.set_filter(text))
+
+    def toggle_summary_row(self, on):
+        self.summary_row = bool(on)
+        self.settings.setValue("summary_row", "true" if on else "false")
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).grid.set_summary_row(bool(on))
+        if on:
+            self.statusBar().showMessage(tr("Click a cell of the Σ row to choose Sum, Average, Min, Max or Count."), 6000)
 
     # ---- AutoFilter (Excel-style column filter menus)
     def toggle_autofilter(self, on):

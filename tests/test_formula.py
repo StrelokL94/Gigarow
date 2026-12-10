@@ -114,3 +114,27 @@ def test_lookup_in_another_sheet():
         assert sales.base["p2"].to_list() == [2.5, 1.5, None]
     finally:
         formula.SHEET_LOOKUP = None
+
+
+def test_lookup_like_excel_case_spaces_and_numbers():
+    import polars as pl
+    import formula
+    from engine import Document
+    prices = Document(pl.DataFrame({"sku": ["a", "B", "c "], "price": [1.5, 2.5, 3.5], "id": [1.0, 2.0, 3.0]}),
+                      title="Prices")
+    sales = Document(pl.DataFrame({"sku": ["A", "b", "c", "d"], "qty": [1, 2, 3, 4]}), title="Sales")
+    formula.SHEET_LOOKUP = lambda n: prices if n.lower() == "prices" else None
+    formula.SHEET_NAMES = lambda: ["Sales", "Prices"]
+    try:
+        sales.add_formula_column("p", "=XLOOKUP([sku], Prices![sku], Prices![price], 0)")
+        assert sales.base["p"].to_list() == [1.5, 2.5, 3.5, 0.0]
+        sales.add_formula_column("q", "=XLOOKUP([qty], Prices![id], Prices![price], \"x\", 0)")
+        assert sales.base["q"].to_list() == ["1.5", "2.5", "3.5", "x"]
+        try:
+            sales.add_formula_column("z", "=XLOOKUP([sku], Nope![sku], Nope![price])")
+            assert False
+        except formula.FormulaError as e:
+            assert "Open sheets" in str(e) and "Prices" in str(e)
+    finally:
+        formula.SHEET_LOOKUP = None
+        formula.SHEET_NAMES = None

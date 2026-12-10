@@ -203,6 +203,12 @@ class GridView(QAbstractScrollArea):
         self.top = 0
         self.hx = 0
         self.frozen_cols = 0             # first columns that do not scroll (View ▸ Freeze)
+        self.summary_on = False          # the summary row under the headers (View ▸ Summary row)
+        self.summary: dict[str, str] = {}   # column name -> function key (sum, avg, …)
+        self._sum_vals: dict[str, object] = {}
+        self._sum_sig = None
+        self._sum_gen = 0
+        self._sum_worker = None
         self._cf = None
         self._styles = None
         self.hidden: set[str] = set()    # hidden column names
@@ -246,7 +252,9 @@ class GridView(QAbstractScrollArea):
         self.f_small.setPointSizeF(max(4.0, self.f_cell.pointSizeF() * 0.82))
         self.fm = QFontMetrics(self.f_cell)
         self.rh = max(12, round(ROW_H * z))
-        self.hh = max(26, round(HDR_H * z))
+        self.hh0 = max(26, round(HDR_H * z))
+        self.sbh = max(18, self.rh) if getattr(self, "summary_on", False) else 0
+        self.hh = self.hh0 + self.sbh
         digits = len(f"{max(1, self.doc.n_rows):,}") if self.doc else 4
         self.rhw = max(46, QFontMetrics(self.f_small).horizontalAdvance("9" * digits + ",") + 18)
         self.editor.setFont(self.f_cell)
@@ -350,6 +358,8 @@ class GridView(QAbstractScrollArea):
         x, y = p.x(), p.y()
         if x < self.rhw and y < self.hh:
             return "corner", -1, -1
+        if self.sbh and self.hh0 <= y < self.hh:
+            return "summary", -1, self.col_at(x)
         if y < self.hh:
             return "colhdr", -1, self.col_at(x)
         if x < self.rhw:
@@ -683,6 +693,11 @@ class GridView(QAbstractScrollArea):
         p.setBrush(QColor(t["accent"] if self.mode == "all" else t["border"]))
         p.setPen(Qt.NoPen)
         p.drawPolygon(tri)
+        if self.sbh:
+            p.setPen(QColor(t["text_muted"]))
+            p.setFont(self.f_hdr)
+            p.fillRect(0, self.hh0, self.rhw - 1, self.sbh - 1, QColor(t["surface"]))
+            p.drawText(QRect(0, self.hh0, self.rhw - 6, self.sbh), Qt.AlignVCenter | Qt.AlignRight, "Σ")
         p.end()
 
     def _rect_of_block(self, blk):
@@ -776,14 +791,16 @@ class GridView(QAbstractScrollArea):
             return None
         x = self.xpos(c + 1)
         s = max(14, round(17 * self.zoom))
-        top_h = round(self.hh * 0.42)
-        y = top_h + (self.hh - top_h - s) // 2 - 1
+        hh = self.hh0
+        top_h = round(hh * 0.42)
+        y = top_h + (hh - top_h - s) // 2 - 1
         return QRect(x - s - 4, y, s, s)
 
     def _paint_col_headers(self, p, cols_range, cx0, cx1):
         t = THEME
         doc = self.doc
         cols = doc.columns
+        hh = self.hh0
         p.save()
         p.setClipRect(cx0, 0, cx1 - cx0, self.hh)
         p.fillRect(cx0, 0, cx1 - cx0, self.hh, QColor(t["header"]))
@@ -792,7 +809,7 @@ class GridView(QAbstractScrollArea):
         sort = {c: d for c, d in (doc.sort_spec or [])}
         filt = doc.filter_text or ""
         filtered = set((getattr(doc, "col_filters", None) or {}).keys()) if filt else set()
-        top_h = round(self.hh * 0.42)
+        top_h = round(hh * 0.42)
         fm_small = QFontMetrics(self.f_small)
         fm_hdr = QFontMetrics(self.f_hdr)
         for c in cols_range:
@@ -803,8 +820,8 @@ class GridView(QAbstractScrollArea):
             name = cols[c]
             sel = c0 <= c <= c1
             if sel:
-                p.fillRect(x, 0, w, self.hh, QColor(t["accent_soft"] if not whole else t["header_sel"]))
-                p.fillRect(x, self.hh - 2, w, 2, QColor(t["accent"]))
+                p.fillRect(x, 0, w, hh, QColor(t["accent_soft"] if not whole else t["header_sel"]))
+                p.fillRect(x, hh - 2, w, 2, QColor(t["accent"]))
             p.setPen(QColor(t["header_sel_text"] if sel else t["header_text"]))
             p.setFont(self.f_small)
             p.drawText(QRect(x, 1, w, top_h), Qt.AlignCenter, col_letter(c))
@@ -827,32 +844,154 @@ class GridView(QAbstractScrollArea):
             tag = _type_tag(doc.schema[name])
             if name in sort:
                 p.setPen(QColor(t["accent"]))
-                p.drawText(QRect(right - 10, top_h, 10, self.hh - top_h - 2), Qt.AlignCenter,
+                p.drawText(QRect(right - 10, top_h, 10, hh - top_h - 2), Qt.AlignCenter,
                            "▼" if sort[name] else "▲")
                 right -= 12
             if fb is None and (f"[{name}]" in filt or (filt and re.search(rf"\b{re.escape(col_letter(c))}\b", filt))):
                 p.setPen(QColor(t["accent"]))
-                p.drawText(QRect(right - 10, top_h, 10, self.hh - top_h - 2), Qt.AlignCenter, "⏷")
+                p.drawText(QRect(right - 10, top_h, 10, hh - top_h - 2), Qt.AlignCenter, "⏷")
                 right -= 12
             tw = fm_small.horizontalAdvance(tag)
             if w > 70:
                 p.setPen(QColor(t["text_muted"]))
-                p.drawText(QRect(right - tw, top_h, tw, self.hh - top_h - 2), Qt.AlignVCenter | Qt.AlignRight, tag)
+                p.drawText(QRect(right - tw, top_h, tw, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignRight, tag)
                 right -= tw + 6
             p.setFont(self.f_hdr)
             left = x + 6
             if name in doc.formulas:
                 p.setPen(QColor(t["accent"]))
-                p.drawText(QRect(left, top_h, 14, self.hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, "ƒ")
+                p.drawText(QRect(left, top_h, 14, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, "ƒ")
                 left += fm_hdr.horizontalAdvance("ƒ ")
             p.setPen(QColor(t["header_sel_text"] if sel else t["text"]))
             label = fm_hdr.elidedText(name, Qt.ElideRight, max(8, right - left))
-            p.drawText(QRect(left, top_h, right - left, self.hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, label)
+            p.drawText(QRect(left, top_h, right - left, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, label)
             p.setPen(QColor(t["grid"]))
-            p.drawLine(x + w - 1, 4, x + w - 1, self.hh - 4)
+            p.drawLine(x + w - 1, 4, x + w - 1, hh - 4)
         p.setPen(QColor(t["border"]))
-        p.drawLine(cx0, self.hh - 1, cx1, self.hh - 1)
+        p.drawLine(cx0, hh - 1, cx1, hh - 1)
+        if self.sbh:
+            self._paint_summary(p, cols_range, cx0, cx1)
         p.restore()
+
+    def _paint_summary(self, p, cols_range, cx0, cx1):
+        """The summary row: one small cell per column, showing the chosen function and its value."""
+        t = THEME
+        y0, h = self.hh0, self.sbh
+        vals = self._summary_values()
+        fm = QFontMetrics(self.f_small)
+        p.fillRect(cx0, y0, cx1 - cx0, h, QColor(t["surface"]))
+        for c in cols_range:
+            if self.cum[c + 1] <= self.cum[c]:
+                continue
+            x = self.xpos(c)
+            w = self.cum[c + 1] - self.cum[c]
+            name = self.doc.columns[c]
+            fn = self.summary.get(name)
+            p.setPen(QColor(t["grid"]))
+            p.drawLine(x + w - 1, y0, x + w - 1, y0 + h)
+            if not fn:
+                p.setPen(QColor(t["text_muted"]))
+                p.setFont(self.f_small)
+                if w > 40:
+                    p.drawText(QRect(x + 6, y0, w - 12, h), Qt.AlignVCenter | Qt.AlignLeft, "Σ ▾")
+                continue
+            import summary_row as SR
+            raw = vals.get(name, "…")
+            txt = raw if raw == "…" else SR.show(raw, fn, lambda s_, n=name: format_number(s_, self.formats.get(n)))
+            lab = tr(SR.SHORT[fn])
+            p.setFont(self.f_small)
+            p.setPen(QColor(t["text_muted"]))
+            lw = fm.horizontalAdvance(lab + " ")
+            if w > lw + 40:
+                p.drawText(QRect(x + 6, y0, lw, h), Qt.AlignVCenter | Qt.AlignLeft, lab)
+            else:
+                lw = 0
+            p.setFont(self.f_hdr)
+            p.setPen(QColor(t["text"]))
+            fh = QFontMetrics(self.f_hdr)
+            p.drawText(QRect(x + 6 + lw, y0, w - 12 - lw, h), Qt.AlignVCenter | Qt.AlignRight,
+                       fh.elidedText(str(txt), Qt.ElideLeft, max(8, w - 12 - lw)))
+        p.setPen(QColor(t["border"]))
+        p.drawLine(cx0, y0, cx1, y0)
+        p.drawLine(cx0, self.hh - 1, cx1, self.hh - 1)
+
+    def _summary_sig(self):
+        d = self.doc
+        return (getattr(d, "version", 0), d.filter_text or "", d.n_rows, len(getattr(d, "undo_stack", [])),
+                len(d.overlay), id(getattr(d, "base", None)), tuple(sorted(self.summary.items())),
+                tuple(d.columns))
+
+    def _summary_values(self):
+        """Cached values; a background pass fills them in when the data, the filter or the functions change."""
+        if not self.summary:
+            return {}
+        sig = self._summary_sig()
+        if sig != self._sum_sig:
+            self._sum_sig = sig
+            self._sum_vals = {}
+            self._start_summary()
+        return self._sum_vals
+
+    def _start_summary(self):
+        import summary_row as SR
+        doc = self.doc
+        funcs = {c: f for c, f in self.summary.items() if c in doc.columns}
+        if not funcs:
+            return
+        try:
+            doc._prepare_read()
+            lf = doc._filtered_lazy()
+            schema = dict(doc.schema)
+        except Exception:  # noqa: BLE001
+            return
+        self._sum_gen += 1
+        gen = self._sum_gen
+        if self._sum_worker is None:
+            self._sum_worker = SR.Worker(self)
+            self._sum_worker.done.connect(self._summary_done)
+        self._sum_worker.run(gen, doc, lf, funcs, schema)
+
+    def _summary_done(self, gen, res):
+        if gen != self._sum_gen or res is None:
+            return
+        self._sum_vals = dict(res)
+        self.viewport().update()
+
+    def set_summary_row(self, on: bool):
+        self.summary_on = bool(on)
+        self._sum_sig = None
+        self._metrics()
+        self._page = None
+        self._update_scrollbars()
+        self._move_editor()
+        self.viewport().update()
+
+    def set_summary_fn(self, col: str, fn: str | None):
+        if fn:
+            self.summary[col] = fn
+        else:
+            self.summary.pop(col, None)
+        self._sum_sig = None
+        self.viewport().update()
+
+    def summary_menu(self, gpos, c):
+        from PySide6.QtGui import QAction
+        from PySide6.QtWidgets import QMenu
+        import summary_row as SR
+        name = self.doc.columns[c]
+        m = QMenu(self)
+        cur = self.summary.get(name)
+        for k, lab in SR.available(self.doc.schema[name]):
+            a = QAction(tr(lab), m)
+            a.setCheckable(True)
+            a.setChecked(k == cur)
+            a.triggered.connect(lambda _=False, k=k: self.set_summary_fn(name, k))
+            m.addAction(a)
+        m.addSeparator()
+        none = QAction(tr("None"), m)
+        none.triggered.connect(lambda: self.set_summary_fn(name, None))
+        m.addAction(none)
+        m.exec(gpos)
 
     def _paint_row_headers(self, p, top, nvis, H):
         t = THEME
@@ -1171,6 +1310,10 @@ class GridView(QAbstractScrollArea):
             return
         pos = e.position().toPoint()
         area, r, c = self.hit(pos)
+        if area == "summary":
+            if e.button() in (Qt.LeftButton, Qt.RightButton) and c >= 0:
+                self.summary_menu(self.viewport().mapToGlobal(pos), c)
+            return
         if e.button() == Qt.RightButton:
             if area == "colhdr":
                 if not (self.mode in ("cols", "all") and self.block()[1] <= c <= self.block()[3]):
@@ -1263,6 +1406,8 @@ class GridView(QAbstractScrollArea):
             hr = self.handle_rect() if self.mode == "cells" and not self.editor.isVisible() else None
             fb = self.filter_button_rect(self.col_at(pos.x())) if area == "colhdr" else None
             if fb is not None and fb.contains(pos):
+                self.viewport().setCursor(Qt.PointingHandCursor)
+            elif area == "summary":
                 self.viewport().setCursor(Qt.PointingHandCursor)
             elif area == "colhdr" and self._near_col_border(pos.x()) is not None:
                 self.viewport().setCursor(Qt.SplitHCursor)

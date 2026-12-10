@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import QObject, QPoint, QStringListModel, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QStringListModel, Qt, QTimer
 from PySide6.QtWidgets import (QCompleter, QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QVBoxLayout)
 
@@ -97,14 +97,33 @@ class _Tip(QLabel):
         self.setMargin(6)
 
 
+def _rank(names, prefix, contains=True, limit=40):
+    """Names that start with the typed text first, then (optionally) those that contain it."""
+    p = prefix.lower()
+    starts = [n for n in names if n.lower().startswith(p)]
+    inside = [n for n in names if contains and p and p in n.lower() and not n.lower().startswith(p)]
+    return (starts + inside)[:limit]
+
+
+_SHEET_PREFIX = re.compile(r"(?:'((?:[^']|'')+)'|([A-Za-z_À-ɏ][A-Za-z0-9_.À-ɏ]*))!$")
+
+
 class FormulaAssist(QObject):
-    """Attach to a QLineEdit: autocomplete of function names and a live syntax tip."""
+    """Attach to a QLineEdit: autocomplete of function names, column names and sheet names, and a live
+    syntax tip. Type [ or the first letters of a column to see the column suggestions."""
     _tip = None
+    # set once by the main window (so the cell editor, the formula bar and the Formula column window all share them)
+    columns_fn = None        # () -> column names of the current sheet
+    sheets_fn = None         # () -> names of the other open sheets
+    sheet_cols_fn = None     # (sheet name) -> its column names
 
     def __init__(self, edit: QLineEdit):
         super().__init__(edit)
         self.edit = edit
-        self.model = QStringListModel(F.completion_names())
+        self.model = QStringListModel([])
+        self._items: dict[str, tuple[str, str]] = {}      # shown text -> (text to insert, kind)
+        self._start = 0
+        self._bracket = False
         self.comp = QCompleter(self.model, edit)
         self.comp.setCaseSensitivity(Qt.CaseInsensitive)
         self.comp.setCompletionMode(QCompleter.PopupCompletion)
@@ -112,9 +131,21 @@ class FormulaAssist(QObject):
         self.comp.setWidget(edit)
         self.comp.activated.connect(self._insert)
         self.comp.popup().setObjectName("FunctionPopup")
+        self.comp.popup().installEventFilter(self)
         edit.textEdited.connect(self._edited)
         edit.cursorPositionChanged.connect(lambda *_: QTimer.singleShot(0, self.update_tip))
         edit.editingFinished.connect(self.hide_tip)
+
+    def eventFilter(self, obj, ev):
+        """Tab accepts the highlighted suggestion (like Enter)."""
+        if ev.type() == QEvent.KeyPress and ev.key() == Qt.Key_Tab and obj is self.comp.popup():
+            idx = obj.currentIndex()
+            if idx.isValid():
+                shown = idx.data()
+                obj.hide()
+                self._insert(shown)
+                return True
+        return False
 
     @classmethod
     def tip(cls):
@@ -122,39 +153,95 @@ class FormulaAssist(QObject):
             cls._tip = _Tip()
         return cls._tip
 
+    def _columns(self):
+        try:
+            return list(self.columns_fn()) if self.columns_fn else []
+        except Exception:  # noqa: BLE001
+            return []
+
+    def _candidates(self, s: str):
+        """(start index in the text, bracket mode, [(shown, insert, kind)]) for the text before the cursor."""
+        if s.count('"') % 2:
+            return None
+        ob, cb = s.rfind("["), s.rfind("]")
+        if ob > cb:                                              # inside [ … ]: column names
+            prefix = s[ob + 1:]
+            cols = self._columns()
+            m = _SHEET_PREFIX.search(s[:ob])
+            if m and self.sheet_cols_fn:
+                cols = list(self.sheet_cols_fn((m.group(1) or m.group(2)).replace("''", "'")) or [])
+            return ob, True, [(f"[{c}]", f"[{c}]", "col") for c in _rank(cols, prefix)]
+        m = _TOKEN.search(s)
+        if not m:
+            return None
+        before = s[:m.start()]
+        if not (len(s) == len(m.group(1)) + 1 or before[-1:] in _OPENERS or before[-1:] == " "):
+            return None
+        prefix = m.group(1)
+        out = []
+        pl_ = prefix.lower()
+        for n in self.model_functions():
+            if n.lower().startswith(pl_):
+                out.append((n, n, "func"))
+        for c in _rank(self._columns(), prefix, contains=len(prefix) >= 2, limit=14):
+            out.append((f"[{c}]", f"[{c}]", "col"))
+        try:
+            sheets = list(self.sheets_fn()) if self.sheets_fn else []
+        except Exception:  # noqa: BLE001
+            sheets = []
+        for n in _rank(sheets, prefix, contains=False, limit=4):
+            q = n if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n) else "'" + n.replace("'", "''") + "'"
+            out.append((q + "!", q + "!", "sheet"))
+        return m.start(), False, out
+
+    def model_functions(self):
+        if not hasattr(self, "_funcs"):
+            self._funcs = F.completion_names()
+        return self._funcs
+
     def _edited(self, text):
         pos = self.edit.cursorPosition()
         if not formula_start(text):
             self.comp.popup().hide()
             self.hide_tip()
             return
-        s = text[:pos]
-        m = _TOKEN.search(s)
-        if m and (len(s) == len(m.group(1)) + 1 or s[m.start() - 1] in _OPENERS or s[m.start() - 1] == " ") \
-                and not s[:m.start()].count('"') % 2:
-            self.comp.setCompletionPrefix(m.group(1))
-            if self.comp.completionCount() and not (self.comp.completionCount() == 1 and
-                                                    self.comp.currentCompletion().upper() == m.group(1).upper()):
-                r = self.edit.cursorRect()
-                r.setWidth(260)
-                r.translate(0, 4)
-                self.comp.complete(r)
-                self.comp.popup().setCurrentIndex(self.comp.completionModel().index(0, 0))
-            else:
-                self.comp.popup().hide()
+        cand = self._candidates(text[:pos])
+        items = cand[2] if cand else []
+        only_exact = (len(items) == 1 and items[0][2] == "func" and cand
+                      and items[0][0].upper() == text[cand[0]:pos].upper())
+        if items and not only_exact:
+            self._start, self._bracket = cand[0], cand[1]
+            self._items = {shown: (ins, kind) for shown, ins, kind in items}
+            self.model.setStringList([i[0] for i in items])
+            self.comp.setCompletionPrefix("")
+            r = self.edit.cursorRect()
+            r.setWidth(280)
+            r.translate(0, 4)
+            self.comp.complete(r)
+            self.comp.popup().setCurrentIndex(self.comp.completionModel().index(0, 0))
         else:
             self.comp.popup().hide()
         self.update_tip()
 
-    def _insert(self, name):
+    def _insert(self, shown):
+        ins, kind = self._items.get(shown, (shown, "func"))
         t, pos = self.edit.text(), self.edit.cursorPosition()
-        m = _TOKEN.search(t[:pos])
-        start = m.start() if m else pos
+        start = self._start
         rest = t[pos:]
-        add = name + ("" if rest.startswith("(") else "(")
+        if kind == "func":
+            add = ins + ("" if rest.startswith("(") else "(")
+        elif kind == "sheet":
+            add = ins + ("" if rest.startswith("[") else "[")
+        else:
+            add = ins
+            if self._bracket and rest.startswith("]"):
+                rest = rest[1:]
         self.edit.setText(t[:start] + add + rest)
         self.edit.setCursorPosition(start + len(add))
-        self.edit.textEdited.emit(self.edit.text())
+        if kind == "sheet":
+            self.edit.textEdited.emit(self.edit.text())       # go on with that sheet's columns
+        else:
+            self.comp.popup().hide()
         QTimer.singleShot(0, self.update_tip)
 
     def update_tip(self):

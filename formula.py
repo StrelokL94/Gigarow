@@ -239,6 +239,11 @@ _TEXT_FUNCS = {"CONCAT", "CONCATENATE", "TEXTJOIN", "UPPER", "LOWER", "PROPER", 
 _DATE_FORMATS = ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y"]
 
 
+def _lookup_key(e):
+    """Lookup keys compare like Excel: case-insensitive, ignoring spaces at the ends, and 1 equals 1.0."""
+    return (e.cast(pl.String).str.strip_chars().str.replace(r"^(-?\d+)\.0+$", "${1}").str.to_lowercase())
+
+
 class Compiler:
     def __init__(self, columns, schema, rid_col, cell_lookup=None, frame=None, scalar_eval=None, anchor_row=None):
         self.columns = list(columns)
@@ -1122,7 +1127,10 @@ class Compiler:
         """(frame, compiler) of the sheet a 'Sheet'!… reference points to."""
         doc = SHEET_LOOKUP(node[1]) if SHEET_LOOKUP else None
         if doc is None:
-            raise FormulaError(f"There is no open sheet called '{node[1]}'")
+            names = SHEET_NAMES() if SHEET_NAMES else []
+            hint = (" Open sheets: " + ", ".join(f"'{n}'" for n in names[:12]) + ". Put names with spaces or "
+                    "symbols in single quotes: 'My sheet'!A:A.") if names else ""
+            raise FormulaError(f"There is no open sheet called '{node[1]}'.{hint}")
         from autofilter import _base_lazy, _collect
         frame = _collect(doc, _base_lazy(doc))
         return frame, Compiler(doc.columns, doc.schema, self.rid)
@@ -1133,16 +1141,19 @@ class Compiler:
             raise FormulaError("Lookup not available here")
         if frame is self.frame:
             self.deps.update({key_col, ret_col})
-        table = frame.select(pl.col(key_col).cast(pl.String).alias("k"), pl.col(ret_col).alias("v")) \
+        table = frame.select(_lookup_key(pl.col(key_col)).alias("k"), pl.col(ret_col).alias("v")) \
             .drop_nulls("k").unique(subset="k", keep="first", maintain_order=True)
-        val = self.c(value_node).cast(pl.String)
+        val = _lookup_key(self.c(value_node))
         res = val.replace_strict(table["k"], table["v"], default=None, return_dtype=table["v"].dtype)
         if default_node is not None:   # only for keys that are really missing, not for empty results
             res = pl.when(val.is_in(table["k"].implode())).then(res).otherwise(self.c(default_node))
         return res
 
     def f_XLOOKUP(self, a):
-        self._n(a, 3, 4, "XLOOKUP")
+        self._n(a, 3, 6, "XLOOKUP")
+        if len(a) >= 5 and not (a[4][0] == "num" and a[4][1] == 0):
+            raise FormulaError("XLOOKUP: only exact matches are supported (match_mode 0)")
+        a = a[:4]
         if a[1][0] == "sheet" or a[2][0] == "sheet":
             if a[1][0] != "sheet" or a[2][0] != "sheet" or a[1][1].lower() != a[2][1].lower():
                 raise FormulaError("XLOOKUP: the lookup and result columns must be on the same sheet")
@@ -1167,6 +1178,7 @@ class Compiler:
 
 
 SPILL_FUNCS = ("UNIQUE", "SORT", "FILTER", "SEQUENCE")
+SHEET_NAMES = None       # set by the window: () -> list of open sheet names (for the error message)
 SHEET_LOOKUP = None      # set by the window: sheet name -> open document (for 'Sheet'!A:A in lookups)
 _SPILL_RE = re.compile(r"^\s*=?\s*[+]?\s*(UNIQUE|SORT|FILTER|SEQUENCE|UNICOS|ÚNICOS|ORDENAR|FILTRAR|SECUENCIA)\s*\(", re.I)
 
@@ -1227,6 +1239,7 @@ Dates
 Lookup
   XLOOKUP(value, [KeyCol], [ResultCol], if_not_found)   VLOOKUP(value, A:D, 3)
   Other open sheets:  XLOOKUP([SKU], Prices![SKU], Prices![Price])   VLOOKUP([SKU], 'Price list'!A:C, 3)
+  Keys match like Excel: capitals, spaces at the ends and 1 / 1.0 make no difference.
   ROW()   CHOOSE   SWITCH   RANK([Sales], [Sales])   SEQUENCE(10)   TEXTBEFORE([Email], "@")   TEXTAFTER
 Lists that fill the cells below (dynamic arrays)
   UNIQUE(A:A)   SORT(A2:A100, 1, -1)   FILTER(A2:A100, B2:B100>50)   SORT(UNIQUE([City]))
