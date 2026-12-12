@@ -1385,17 +1385,24 @@ class GridView(QAbstractScrollArea):
             main.xedit_cancel()
         elif k in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Left, Qt.Key_Right) and not (mods & (Qt.ControlModifier | Qt.ShiftModifier)):
             self.point_key(k)
+            if self.point_cell:                      # the highlighted cell follows the reference, like Excel
+                span = self.point_span
+                self.set_selection(self.point_cell[:2])
+                self.point_span = span
         elif k in (Qt.Key_Shift, Qt.Key_Control, Qt.Key_Alt, Qt.Key_Meta):
             return
-        elif e.text() and not (mods & Qt.ControlModifier):
-            ed = main.edit_target()                 # typing goes on in the formula: back to its sheet
-            main.xedit_return()
+        elif (e.text() and e.text() >= " " and not (mods & (Qt.ControlModifier | Qt.AltModifier))) or k in (
+                Qt.Key_Backspace, Qt.Key_Delete, Qt.Key_Home, Qt.Key_End, Qt.Key_F4):
+            ed = main.edit_target()                 # typing goes on in the formula, like Excel: you stay on this sheet
             if ed is not None:
                 QApplication.sendEvent(ed, e)
+                self.viewport().update()
+                main.update_mode()
         else:
             before = (self.block(), self.mode)
             self._key_press(e)                       # Ctrl+Space (column), Shift+arrows (range), Ctrl+arrows ...
-            if (self.block(), self.mode) != before and self._point_target() is not None:
+            space = k == Qt.Key_Space and bool(mods & (Qt.ControlModifier | Qt.ShiftModifier))
+            if ((self.block(), self.mode) != before or space) and self._point_target() is not None:
                 self.insert_ref(self.block(), cols=self.mode == "cols")
 
     def _key_press(self, e):

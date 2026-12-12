@@ -1581,6 +1581,14 @@ class MainWindow(QMainWindow):
         m.addAction(tr("Close"), lambda: self.close_tab(i))
         m.exec(self.tabs.tabBar().mapToGlobal(pos))
 
+    def _unique_title(self, name):
+        """A tab title that is just the sheet name (no file name); " (2)" is added only if another tab has it."""
+        have = {self.tabs.widget(i).doc.title for i in range(self.tabs.count())}
+        t, n = name, 2
+        while t in have:
+            t, n = f"{name} ({n})", n + 1
+        return t
+
     def update_tab_title(self, sheet):
         i = self.tabs.indexOf(sheet)
         if i >= 0:
@@ -1735,11 +1743,36 @@ class MainWindow(QMainWindow):
             g = self.tabs.widget(i).grid
             g.point_span = g.point_cell = None
         s = self.sheet()
-        if getattr(self, "edit_sheet", None) is not None and s is self.edit_sheet:
+        src = getattr(self, "edit_sheet", None)
+        if src is not None and s is self.edit_sheet:
             ed = self.edit_target()
             if ed is not None:
                 ed.setFocus()
+        elif src is not None and s is not None:
+            self._auto_reference(s)
         self.update_mode()
+
+    def _auto_reference(self, s):
+        """Switching sheets while a formula is open puts the reference of the cell / column selected on the new
+        sheet into the formula (Excel does the same); a reference from an earlier switch is replaced."""
+        ed = self.edit_target()
+        g = s.grid
+        if ed is None or not s.doc.n_cols or not s.doc.n_rows:
+            return
+        auto = getattr(self, "_auto_ref", None)
+        if auto and auto[0] is ed:
+            _, a, b, ref = auto
+            t = ed.text()
+            if t[a:b] == ref and ed.cursorPosition() == b:
+                ed.setText(t[:a] + t[b:])
+                ed.setCursorPosition(a)
+        self._auto_ref = None
+        if not g.can_point():
+            return
+        a = ed.cursorPosition()
+        g.insert_ref(g.block(), cols=g.mode == "cols")
+        b = ed.cursorPosition()
+        self._auto_ref = (ed, a, b, ed.text()[a:b])
 
     def editor_started(self, editor):
         self.edit_sheet = self.sheet() if editor is self.formula_bar else editor.grid.sheet
@@ -1758,6 +1791,7 @@ class MainWindow(QMainWindow):
 
     def editor_finished(self):
         self.edit_sheet = None
+        self._auto_ref = None
         self.fb_cancel.setEnabled(False)
         self.fb_ok.setEnabled(False)
         ed = getattr(self, "_mirrored", None)
@@ -2699,7 +2733,7 @@ class MainWindow(QMainWindow):
         self.apply_col_filters(s, cf)
 
     def _new_sheet_from(self, df, title):
-        doc = Document(df, title=title)
+        doc = Document(df, title=self._unique_title(title))
         doc.dirty = True
         return self.add_doc(doc)
 
@@ -2994,7 +3028,14 @@ class MainWindow(QMainWindow):
 
     # ---- file
     def new_sheet(self):
-        self.add_doc(Document.blank())
+        """Sheet1, Sheet2, Sheet3 … like Excel (the first free number)."""
+        have = {self.tabs.widget(i).doc.title for i in range(self.tabs.count())}
+        n = 1
+        while f"Sheet{n}" in have:
+            n += 1
+        doc = Document.blank()
+        doc.title = f"Sheet{n}"
+        self.add_doc(doc)
 
     def open_file(self, path=None, opts=None, large=None, then=None):
         if not path:
@@ -3032,7 +3073,7 @@ class MainWindow(QMainWindow):
                         if not items:
                             return self.error("The tables of this workbook could not be read.")
                         for t, df in items:
-                            doc = Document(df, title=f"{base} – {t['name']}")
+                            doc = Document(df, title=self._unique_title(str(t["name"])))
                             doc.path = None
                             doc.source = path
                             doc.table = xltables.make(t["name"], t.get("style"), t.get("banded", True))
@@ -3046,7 +3087,7 @@ class MainWindow(QMainWindow):
                 if not sheets:
                     return self.error("This workbook has no data.")
                 for name, df in sheets.items():
-                    doc = Document(df, title=f"{base} – {name}" if len(sheets) > 1 else base)
+                    doc = Document(df, title=self._unique_title(str(name)) if len(sheets) > 1 else base)
                     doc.path = None       # Save asks where: saving one sheet over the workbook would lose the others
                     doc.source = path
                     self.add_doc(doc)
