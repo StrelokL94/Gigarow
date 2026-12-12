@@ -830,6 +830,22 @@ class Document:
     def _spill_values(self, col, rids):
         return self.base.get_column(col).gather(rids)
 
+    def _grow_for_list(self, text, anchor):
+        """A list formula (UNIQUE / SORT / FILTER ...) on a new sheet adds the rows its result needs."""
+        if not getattr(self, "growable", False) or self.view_idx is not None:
+            return
+        try:
+            _, comp = self._compile_info(text, anchor)
+            raw = getattr(comp, "raw_list", None)
+            if raw is None:
+                return
+            need = anchor + int(self.base.select(raw.len().alias("__n")).item())
+        except Exception:  # noqa: BLE001      # the real error is reported when the formula is evaluated
+            return
+        short = need - self.total_rows
+        if short > 0:
+            self.grow(short + 100)
+
     def _spill_rids(self, col, anchor):
         """Cells a list formula (UNIQUE / SORT / FILTER) at row `anchor` fills: down to the last row.
         Like Excel's #SPILL!, the cells below must be empty."""
@@ -857,6 +873,7 @@ class Document:
         text = text if text.strip().startswith("=") else "=" + text.strip()
         rids = rids.cast(pl.UInt32).unique().sort()
         if rids.len() == 1 and is_spill_formula(text):
+            self._grow_for_list(text, int(rids[0]))
             rids = self._spill_rids(col, int(rids[0]))
         vals, comp = self._eval_region(col, text, anchor, rids)
         self._register_formula(col, text, anchor, rids, comp)

@@ -986,7 +986,11 @@ class Compiler:
         idx = pl.int_range(pl.len())
         if self.anchor_row:
             idx = idx - self.anchor_row
-        return pl.when(idx >= 0).then(arr.implode().list.get(idx, null_on_oob=True))
+        # one extra null at the end stands for "past the end of the list"; gather is linear in the table height
+        # (a list broadcast to every row would need memory for height x height values)
+        padded = arr.extend_constant(None, 1)
+        slot = pl.min_horizontal(idx.clip(lower_bound=0), padded.len() - 1)
+        return pl.when(idx >= 0).then(padded.gather(slot))
 
     def _mark(self, arr, top=None):
         self.has_agg = True
@@ -1027,7 +1031,12 @@ class Compiler:
         cond = self._array(a[1])
         out = self._array(a[0]).filter(cond.fill_null(False))
         if len(a) == 3 and a[2][0] != "missing":
-            return self._mark(pl.when(out.len() == 0).then(self.c(a[2])).otherwise(out))
+            alt = self.c(a[2])
+            if a[2][0] == "str" and not self._is_textish(out):
+                out = out.cast(pl.String)
+            elif a[2][0] == "num" and self._is_textish(out):
+                alt = alt.cast(pl.String)
+            return self._mark(out.append(alt).head(pl.max_horizontal(out.len(), 1)))
         return self._mark(out)
 
     def f_SEQUENCE(self, a):
@@ -2080,6 +2089,7 @@ def compile_formula_ex(text, columns, schema, rid_col, cell_lookup=None, frame=N
     comp = Compiler(columns, schema, rid_col, cell_lookup, frame, scalar_eval, anchor_row)
     comp.array_out = tree[0] == "func" and _ALIASES.get(tree[1], tree[1]) in SPILL_FUNCS
     expr = comp.c(tree)
+    comp.raw_list = expr if comp.array_out else None      # the list before it is padded to the table height
     if comp.array_out:
         expr = comp.spill(expr)
     return expr, comp

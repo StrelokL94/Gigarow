@@ -101,3 +101,33 @@ def test_finance_and_math(run):
     assert round(first(run, "=STDEV.P(Moves!C:C)"), 4) == 17.0783
     assert first(run, "=MODE(1,2,2,3)") == 2
     assert round(first(run, "=CORREL(Moves!C:C,Moves!C:C)"), 6) == 1.0
+
+
+def test_filter_if_empty_and_spill_padding():
+    import polars as pl
+    from engine import Document
+    df = pl.DataFrame({"A": ["x", "y", "x", "z"], "B": [None] * 4, "C": [1, 2, 3, 4]}).with_columns(pl.col("B").cast(pl.String))
+    rid0 = pl.Series([0], dtype=pl.UInt32)
+    d = Document(df, title="t")
+    d.put_formula("B", '=FILTER(A:A,C:C>100,"none")', 0, rid0)
+    assert d.base["B"].to_list() == ["none", None, None, None]
+    d = Document(df, title="t")
+    d.put_formula("B", "=UNIQUE(A:A)", 0, rid0)
+    assert d.base["B"].to_list() == ["x", "y", "z", None]
+
+
+def test_unique_of_millions_of_distinct_values_stays_small(tmp_path):
+    """A list formula must not need memory for (rows x rows) values - 3 million distinct values crashed."""
+    import resource
+    import polars as pl
+    import largefile
+    n = 1_500_000
+    p = tmp_path / "big.csv"
+    pl.DataFrame({"A": [f"id{i}" for i in range(n)], "B": pl.Series(range(n))}).write_csv(p)
+    d = largefile.DiskDocument.open(str(p))
+    d.add_column("F")
+    before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    d.put_formula("F", "=UNIQUE(A:A)", 0, pl.Series([0], dtype=pl.UInt32))
+    after = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // 1024
+    assert after - before < 1500, (before, after)
+    assert d._source(overlay=False).slice(n - 1, 1).collect()["F"].to_list() == [f"id{n - 1}"]

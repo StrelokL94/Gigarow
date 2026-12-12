@@ -235,3 +235,21 @@ def test_ctrl_space_again_turns_a_cell_reference_into_the_column(win, qapp):
     assert g1.editor.text() == "=SUM(Data!A:A,Data!B1", g1.editor.text()
     QTest.keyClick(qapp.focusWidget(), Qt.Key_Space, Qt.ControlModifier)
     assert g1.editor.text() == "=SUM(Data!A:A,Data!B:B", g1.editor.text()
+
+
+def test_unique_on_a_new_sheet_adds_the_rows_it_needs(win, qapp):
+    n = 4321
+    src = win.add_doc(Document(pl.DataFrame({"city": [f"c{i}" for i in range(n)]}), title="Data"))
+    win.new_sheet()
+    s = win.sheet()
+    assert s.doc.n_rows == 1000
+    g = s.grid
+    g.set_selection((2, 0))
+    text = "=UNIQUE(Data!A:A)"
+    g.start_edit(text)
+    g.editor.finished.emit(text, "stay")
+    _wait(qapp, 40)
+    assert s.doc.n_rows >= 2 + n, s.doc.n_rows
+    col = s.doc.base[s.doc.columns[0]]
+    assert col[2] == "c0" and col[2 + n - 1] == f"c{n - 1}"
+    win.undo() if hasattr(win, "undo") else None
