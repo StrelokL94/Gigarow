@@ -14,6 +14,7 @@ from formula import col_letter, letters_to_index
 
 _PIECE = re.compile(r'''
     (?P<str>"(?:[^"]|"")*")                                   # string literal: unchanged
+  | (?P<sheet>'(?:[^']|'')*'!|(?<![A-Za-z0-9_.])[A-Za-z_][A-Za-z0-9_.]*!)   # sheet name: unchanged
   | (?P<br>\[[^\]]*\])                                        # [Column Name]: unchanged
   | (?P<colrange>(?<![A-Za-z0-9_.])(?P<a1>\$?)(?P<c1>[A-Za-z]{1,3}):(?P<a2>\$?)(?P<c2>[A-Za-z]{1,3})(?![A-Za-z0-9_(]))
   | (?P<cell>(?<![A-Za-z0-9_.])(?P<ca>\$?)(?P<cl>[A-Za-z]{1,3})(?P<ra>\$?)(?P<num>\d+)(?![A-Za-z0-9_(]))
@@ -35,7 +36,7 @@ def shift_formula(text: str, rows: int = 0, cols: int = 0) -> str:
         return text
 
     def sub(m):
-        if m.group("str") or m.group("br"):
+        if m.group("str") or m.group("br") or m.group("sheet"):
             return m.group(0)
         if m.group("colrange"):
             a1, c1, a2, c2 = m.group("a1"), m.group("c1"), m.group("a2"), m.group("c2")
@@ -56,7 +57,7 @@ def shared_key(text: str, row0: int, col0: int) -> str:
     """R1C1-style form of a formula typed at (row0, col0), both 0-based.
     Two cells whose formulas have the same key are 'the same formula' (a filled range)."""
     def sub(m):
-        if m.group("str") or m.group("br"):
+        if m.group("str") or m.group("br") or m.group("sheet"):
             return m.group(0)
         if m.group("colrange"):
             a1, c1, a2, c2 = m.group("a1"), m.group("c1"), m.group("a2"), m.group("c2")
@@ -92,7 +93,7 @@ def remap_columns(text: str, old_cols: list, new_cols: list) -> str:
         return None if j is None else col_letter(j)
 
     def sub(m):
-        if m.group("str") or m.group("br"):
+        if m.group("str") or m.group("br") or m.group("sheet"):
             return m.group(0)
         if m.group("colrange"):
             n1, n2 = move(m.group("c1")), move(m.group("c2"))

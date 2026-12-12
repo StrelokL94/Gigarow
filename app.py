@@ -1076,6 +1076,7 @@ class MainWindow(QMainWindow):
         A("save_as", "Save as…", self.save_as, "Ctrl+Shift+S", icon="save")
         QShortcut(QKeySequence("F12"), self, activated=self.save_as)
         A("export_view", "Export filtered rows…", self.export_view, icon="file-output")
+        A("export_workbook", "Export all sheets to one Excel workbook…", self.export_workbook, icon="file-output")
         A("close_tab", "Close tab", lambda: self.close_tab(self.tabs.currentIndex()), "Ctrl+W", icon="x")
         A("quit", "Exit", self.close, "Ctrl+Q", icon="log-out")
         A("undo", "Undo", self.undo, "Ctrl+Z", icon="undo-2")
@@ -1247,7 +1248,7 @@ class MainWindow(QMainWindow):
         a = self.actions
         fm = QMenu(self)
         fm.setObjectName("FileMenu")
-        for k in ("new", "open", "open_opts", "recent", None, "save", "save_as", "save_project", "export_view", "pdf",
+        for k in ("new", "open", "open_opts", "recent", None, "save", "save_as", "save_project", "export_view", "export_workbook", "pdf",
                   None, "recipe_show", "recipe_apply", "schedule", None, "settings", "customize_ribbon", "shortcuts", None,
                   "close_tab", "quit"):
             if k == "recent":
@@ -1607,7 +1608,7 @@ class MainWindow(QMainWindow):
             sheet.goto(0, 0)
         return sheet
 
-    _NEEDS_SHEET = ("save", "save_as", "export_view", "close_tab", "undo", "redo", "cut", "copy", "paste",
+    _NEEDS_SHEET = ("save", "save_as", "export_view", "export_workbook", "close_tab", "undo", "redo", "cut", "copy", "paste",
                     "clear_cells", "fill_down", "fill_right", "select_all", "paste_values", "find", "replace", "goto", "sort_asc",
                     "sort_desc", "sort", "filter", "filter_col", "filter_value", "clear_filter", "remove_dups",
                     "group", "join", "col_stats", "new_formula", "edit_formula", "insert_function", "autosum", "adv_filter", "refresh",
@@ -1649,10 +1650,12 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(APP_NAME)
             return
         d = s.doc
-        full = d.path or getattr(d, "source", None) or getattr(d, "project_path", None) or ""
+        proj = getattr(d, "project_path", None) or ""       # Ctrl+S saves into the project, so show that
+        full = proj or d.path or getattr(d, "source", None) or ""
         fname = os.path.basename(full) if full else ""
         self.lbl_file.setText(f"📄 {fname}  ·" if fname else "")
-        self.lbl_file.setToolTip(full)
+        src = d.path or getattr(d, "source", None) or ""
+        self.lbl_file.setToolTip(full + (f"\n{tr('Data from')}: {src}" if proj and src else ""))
         if d.view_idx is not None and d.filter_text:
             txt = tr(f"{d.n_rows:,} rows (filtered from {d.total_rows:,}) × {d.n_cols:,} columns")
         else:
@@ -3410,7 +3413,43 @@ class MainWindow(QMainWindow):
             self.update_tab_title(s)
             self.update_status()
             self.statusBar().showMessage(f"Saved {n:,} rows to {path}", 8000)
+        if path.lower().endswith(".xlsx"):          # column widths, hidden columns and frozen panes go into the workbook
+            g = s.grid
+            s.doc.xlsx_view = {"hidden": set(g.hidden), "colw": dict(g.colw), "frozen": (g.frozen_rows, g.frozen_cols)}
         self.run_task(f"Saving {os.path.basename(path)}…", lambda: s.doc.save(path, view_only, sep, bom), done)
+
+    def export_workbook(self):
+        """All open sheets into one Excel workbook (one worksheet each)."""
+        s = self.sheet()
+        if not s or self.tabs.count() < 1:
+            return
+        start = os.path.splitext(s.doc.path or s.doc.title)[0] + ".xlsx"
+        path, _ = QFileDialog.getSaveFileName(self, tr("Export all sheets to one Excel workbook"), start,
+                                              tr("Excel workbook (*.xlsx)"))
+        if not path:
+            return
+        if not path.lower().endswith(".xlsx"):
+            path += ".xlsx"
+        docs = [self.tabs.widget(i).doc for i in range(self.tabs.count())]
+        first = s.doc
+        g = s.grid
+        first.xlsx_view = {"hidden": set(g.hidden), "colw": dict(g.colw), "frozen": (g.frozen_rows, g.frozen_cols)}
+
+        def work():
+            extra = []
+            for d in docs:
+                if d is first:
+                    continue
+                cols, total, chunk = d._export_source(False)
+                extra.append((d.title, cols, total, chunk))
+            from excel_io import unique_sheet_name
+            first.xlsx_extra, first.xlsx_sheet_name = extra, unique_sheet_name(first.title, set())
+            try:
+                return first.save(path, False, None, False)
+            finally:
+                first.xlsx_extra = first.xlsx_sheet_name = None
+        self.run_task(f"Saving {os.path.basename(path)}…", work,
+                      lambda n: self.statusBar().showMessage(f"Saved {len(docs)} sheets to {path}", 8000))
 
     def close_tab(self, i):
         w = self.tabs.widget(i)

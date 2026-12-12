@@ -823,6 +823,13 @@ class Document:
         if col in comp.deps and comp.needs_order and rids.len() > 1:
             raise FormulaError(f"A filled formula in column {col} refers to other rows of the same column "
                                f"(like =D1+1 in D2). Use Fill Series or ROW() for numbering instead.")
+        if rids.len() <= 5000 and self.base.height > 50000 and rids.is_sorted() and rids.n_unique() == rids.len():
+            # a few cells of a big table: let the optimizer compute only those rows where that is safe
+            # (row-wise formulas such as lookups); formulas that need the whole column still see all of it
+            one = self.base.lazy().with_columns(expr.alias("__v")).filter(pl.col(RID).is_in(rids.cast(pl.UInt32))) \
+                .select("__v").collect().get_column("__v")
+            if one.len() == rids.len():
+                return one, comp
         full = self.base.select(expr.alias("__v")).get_column("__v")
         vals = full if full.len() == 1 else full.gather(rids)
         return vals, comp
@@ -1673,10 +1680,25 @@ class Document:
         if total > 20 * (EXCEL_MAX_ROWS - 1):
             raise FormulaError(f"{total:,} rows would need {total // (EXCEL_MAX_ROWS - 1) + 1} Excel sheets. "
                                "Filter the data first, or save as CSV or Parquet.")
-        write_xlsx(path, cols, total, chunk, sheet_base=os.path.splitext(os.path.basename(path))[0][:25] or "Sheet",
+        vs = getattr(self, "xlsx_view", None) or {}
+        # live row-wise formula columns are written as real Excel formulas when the rows come out in sheet order
+        same_order = not view_only and self.view_idx is None and not self.sort_spec
+        base = getattr(self, "xlsx_sheet_name", None) or os.path.splitext(os.path.basename(path))[0][:25] or "Sheet"
+        write_xlsx(path, cols, total, chunk, sheet_base=base,
                    formats=getattr(self, "col_formats", None), table=self._xlsx_table(cols, view_only),
-                   **self._xlsx_styles(cols, view_only))
+                   hidden=vs.get("hidden"), widths=vs.get("colw"), frozen=vs.get("frozen", (0, 0)),
+                   formulas={c: t for c, t in self.formulas.items() if not self.formula_has_agg(c)} if same_order else None,
+                   extra_sheets=getattr(self, "xlsx_extra", None), **self._xlsx_styles(cols, view_only))
         return total
+
+    def formula_has_agg(self, col):
+        agg = getattr(self, "formula_agg", None)
+        if agg is not None and col in agg:
+            return bool(agg[col])
+        try:
+            return bool(self._compile_info(self.formulas[col], self.formula_anchor.get(col) or 0)[1].has_agg)
+        except Exception:  # noqa: BLE001
+            return True
 
     def _xlsx_table(self, cols, view_only):
         """The table to write with the sheet: the whole sheet, or its range when the rows come out in the stored order."""

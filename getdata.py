@@ -1076,6 +1076,7 @@ class GetData:
             doc = Document(df, title=title)
             doc.path = path
             doc.query = spec
+            doc.query_title = title          # which table of the source this sheet is (for Refresh)
             m.add_doc(doc)
         self._remember(spec)
 
@@ -1315,18 +1316,68 @@ class GetData:
             if not ok:
                 return
 
-        def done(frames):
-            title, df = frames[0]
-            old = s.doc
+        keep = self._layout_snapshot(s)
+        old = s.doc
+        want = getattr(old, "query_title", None)
+
+        def work():                                   # in the background: load, build the sheet, replay the steps
+            frames = load(spec, pwd)
+            title, df = next((f for f in frames if f[0] == want), frames[0])
             doc = Document(df, title=old.title, path=old.path)
             doc.query = spec
+            doc.query_title = want or title
+            for attr in ("project_path", "source"):          # a refreshed sheet still belongs to its project file
+                if getattr(old, attr, None):
+                    setattr(doc, attr, getattr(old, attr))
+            return doc, self._replay_layout(doc, keep)
+
+        def done(res):
+            doc, skipped = res
             if getattr(old, "large", False):
                 old.close()
             s.doc = doc
             s.grid._page = None
+            self._restore_view(s, keep, doc)
             m.after_change(s)
-            m.statusBar().showMessage(tr(f"Refreshed: {df.height:,} rows"), 6000)
-        m.run_task(f"Refreshing {s.doc.title}…", lambda: load(spec, pwd), done)
+            msg = tr(f"Refreshed: {doc.n_rows:,} rows") + (f" – {len(keep['steps'])} steps kept" if keep["steps"] else "")
+            if skipped:
+                msg += f" ({len(skipped)} skipped)"
+            m.statusBar().showMessage(msg, 8000)
+            if skipped:
+                QMessageBox.information(m, tr("Refresh"), tr("These steps no longer fit the refreshed data and were "
+                                        "skipped:") + "\n\n" + "\n".join(f"{n}. {d}\n    {why}" for n, d, why in skipped))
+        m.run_task(f"Refreshing {s.doc.title}…", work, done)
+
+    # ---- what a refresh keeps (like the applied steps of a Power Query)
+    def _layout_snapshot(self, s):
+        g = s.grid
+        return {"steps": [dict(st) for st in getattr(s.doc, "recipe", [])],
+                "order": list(s.doc.columns), "hidden": set(g.hidden), "colw": dict(g.colw),
+                "frozen_cols": g.frozen_cols, "frozen_rows": g.frozen_rows}
+
+    def _replay_layout(self, doc, keep):
+        import recipes
+        skipped = recipes.apply_tolerant(doc, keep["steps"])
+        # columns the source gained keep to the end; the others keep the order they had before the refresh
+        now = list(doc.columns)
+        known = [c for c in keep["order"] if c in now]
+        target = known + [c for c in now if c not in known]
+        if target != now and len(target) == len(now):
+            n = len(doc.recipe)
+            try:
+                doc.move_columns(target, 0)
+            except Exception:  # noqa: BLE001
+                pass
+            del doc.recipe[n:]
+        doc.dirty = False
+        return skipped
+
+    def _restore_view(self, s, keep, doc):
+        g = s.grid
+        cols = set(doc.columns)
+        g.hidden = {c for c in keep["hidden"] if c in cols}
+        g.colw = {c: w for c, w in keep["colw"].items() if c in cols}
+        g.frozen_cols, g.frozen_rows = keep["frozen_cols"], keep["frozen_rows"]
 
     def open_recent(self, spec):
         m = self.main

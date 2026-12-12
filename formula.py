@@ -292,6 +292,31 @@ def _lookup_key(e):
     return (e.cast(pl.String).str.strip_chars().str.replace(r"^(-?\d+)\.0+$", "${1}").str.to_lowercase())
 
 
+class _LazySheet:
+    """Another sheet, read column by column: only the columns a formula uses are loaded
+    (a 5 GB sheet with 200 columns is never pulled into memory as a whole)."""
+
+    def __init__(self, doc, lf, collect, cache=None):
+        self._doc, self._lf, self._collect, self._cache = doc, lf, collect, cache if cache is not None else {}
+
+    def get_column(self, name):
+        if name not in self._cache:
+            self._cache[name] = self._collect(self._doc, self._lf.select(pl.col(name))).get_column(name)
+        return self._cache[name]
+
+    def select(self, *exprs):
+        return self._collect(self._doc, self._lf.select(*exprs))
+
+    def slice(self, offset, length=None):
+        return _LazySheet(self._doc, self._lf.slice(offset, length), self._collect)
+
+    def __getattr__(self, name):                    # anything else: load the whole sheet once
+        if name.startswith("__"):
+            raise AttributeError(name)
+        full = self.__dict__.setdefault("_full", self._collect(self._doc, self._lf))
+        return getattr(full, name)
+
+
 class Compiler:
     def __init__(self, columns, schema, rid_col, cell_lookup=None, frame=None, scalar_eval=None, anchor_row=None):
         self.columns = list(columns)
@@ -1461,7 +1486,7 @@ class Compiler:
                     "symbols in single quotes: 'My sheet'!A:A.") if names else ""
             raise FormulaError(f"There is no open sheet called '{node[1]}'.{hint}")
         from autofilter import _base_lazy, _collect
-        frame = _collect(doc, _base_lazy(doc))
+        frame = _LazySheet(doc, _base_lazy(doc), _collect)
         cache[node[1].lower()] = (frame, Compiler(doc.columns, doc.schema, self.rid))
         return cache[node[1].lower()]
 

@@ -114,3 +114,15 @@ def apply(doc, steps, progress=None):
             msg = str(e).split("\n\nThis error occurred")[0]
             raise FormulaError(f"Step {i + 1} of {len(steps)} failed – {describe(s)}:\n{msg}") from None
     return len(steps)
+
+
+def apply_tolerant(doc, steps):
+    """Replay steps after a refresh. A step that no longer fits the new data (its column is gone ...) is skipped,
+    the other steps still run. Returns the list of (step number, description, reason) that were skipped."""
+    skipped = []
+    for i, s in enumerate(steps):
+        try:
+            getattr(doc, s["op"])(*s.get("args", []), **s.get("kwargs", {}))
+        except Exception as e:  # noqa: BLE001
+            skipped.append((i + 1, describe(s), str(e).split("\n\nThis error occurred")[0].strip()))
+    return skipped

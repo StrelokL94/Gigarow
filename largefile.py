@@ -593,7 +593,17 @@ class DiskDocument(Document):
                 out = fn(self)
                 ops = self._pending
                 if ops:
-                    self._rewrite(lambda lf: self._apply_ops(lf, ops))
+                    touched = {op[1] for op in ops}
+                    redo = [c for c, ds in self.formula_deps.items()
+                            if c in self.formulas and c not in touched and set(ds) & touched]
+
+                    def run_ops(lf):
+                        lf = self._apply_ops(lf, ops)
+                        for c in redo:                  # formula columns that read what was just changed
+                            expr, _ = self._compile_ex(self.formulas[c], base=lf, anchor=self.formula_anchor.get(c))
+                            lf = lf.with_columns(expr.alias(c))
+                        return lf
+                    self._rewrite(run_ops)
             finally:
                 self._pending = None
             return out
@@ -697,7 +707,9 @@ class DiskDocument(Document):
             if name in comp.deps:
                 raise FormulaError("A formula column cannot refer to itself")
             collect(self._plan(overlay=False).head(5).with_columns(expr.alias(name)))   # validate early
-            if self.overlay:
+            if self.overlay or comp.has_agg:
+                # edits pending, or the formula needs other rows (lookups, SUM ...): computing it for every screen
+                # would repeat the whole job each time you scroll, so calculate it once and keep the values
                 self._rewrite(lambda lf: lf.with_columns(expr.alias(name)))
             else:     # computed on the fly, only for the rows you look at
                 self._add_step(lambda lf, e=expr, nm=name: lf.with_columns(e.alias(nm)))
