@@ -118,7 +118,7 @@ def test_filter_if_empty_and_spill_padding():
 
 def test_unique_of_millions_of_distinct_values_stays_small(tmp_path):
     """A list formula must not need memory for (rows x rows) values - 3 million distinct values crashed."""
-    import resource
+    resource = pytest.importorskip("resource")      # Unix only (memory measurement)
     import polars as pl
     import largefile
     n = 1_500_000
