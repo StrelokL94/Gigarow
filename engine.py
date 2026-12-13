@@ -608,6 +608,8 @@ class Document:
         cellstyle.restore(self, styles)
 
     def _remember(self, st):
+        if not getattr(self, "_rec_depth", 0):
+            self.untracked = True          # a change a recipe cannot replay (typed cells, pasted values ...)
         self.undo_stack.append(st)
         try:      # small sheets keep more undo steps (each step only holds what changed)
             limit = 100 if self.base.estimated_size() < 300_000_000 else MAX_UNDO

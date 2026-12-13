@@ -208,3 +208,90 @@ def pivot(doc, rows, columns, values, totals=True, limit_cols=500) -> pl.DataFra
                                                          zip(g.columns, g.with_columns(pl.col(rows[0]).cast(pl.String)).dtypes)})],
                           how="vertical_relaxed")
     return g
+
+
+# ------------------------------------------------------------------ data quality report
+_BATCH = 12          # columns per pass: keeps memory flat on files with hundreds of columns
+
+
+def quality(doc, progress=None) -> pl.DataFrame:
+    """One row per column: empty cells, distinct values (approximate), odd spacing, numbers stored as text,
+    min / max and notes about what looks wrong. Streams over the data in small batches of columns."""
+    lf = _base_lazy(doc)
+    cols = list(doc.columns)
+    total = int(_collect(doc, lf.select(pl.len())).item())
+    rows = []
+    for k in range(0, len(cols), _BATCH):
+        part = cols[k:k + _BATCH]
+        exprs = []
+        for i, c in enumerate(part):
+            x, dt = pl.col(c), doc.schema[c]
+            txt = is_text(dt)
+            blank = (x.is_null() | (x.str.strip_chars() == "")) if txt else x.is_null()
+            exprs += [blank.sum().alias(f"{i}_blank"),
+                      (x.n_unique() if total <= 2_000_000 else x.approx_n_unique()).alias(f"{i}_distinct")]
+            if txt:
+                s_ = x.str.strip_chars()
+                exprs += [(x.is_not_null() & (x != s_)).sum().alias(f"{i}_spaces"),
+                          ((~blank) & s_.cast(pl.Float64, strict=False).is_not_null()).sum().alias(f"{i}_numtext"),
+                          x.str.len_chars().min().alias(f"{i}_minlen"), x.str.len_chars().max().alias(f"{i}_maxlen"),
+                          x.min().alias(f"{i}_min"), x.max().alias(f"{i}_max")]
+            elif is_numeric(dt):
+                exprs += [x.min().alias(f"{i}_min"), x.max().alias(f"{i}_max"), x.mean().alias(f"{i}_mean"),
+                          (x < 0).sum().alias(f"{i}_neg")]
+            else:
+                exprs += [x.min().alias(f"{i}_min"), x.max().alias(f"{i}_max")]
+        r = _collect(doc, lf.select(exprs)).row(0, named=True)
+        for i, c in enumerate(part):
+            dt = doc.schema[c]
+            blank, dist = int(r[f"{i}_blank"] or 0), int(r[f"{i}_distinct"] or 0)
+            filled = total - blank
+            notes = []
+            if total and blank == total:
+                notes.append("empty column")
+            elif filled and dist <= 1:
+                notes.append("same value in every row")
+            if total and blank / total > 0.5 and blank < total:
+                notes.append(f"{blank / total:.0%} empty")
+            if is_text(dt):
+                sp, nt = int(r[f"{i}_spaces"] or 0), int(r[f"{i}_numtext"] or 0)
+                if sp:
+                    notes.append(f"{sp:,} with extra spaces")
+                if filled and nt == filled:
+                    notes.append("numbers stored as text")
+                elif nt:
+                    notes.append(f"{nt:,} numbers mixed with text")
+            elif is_numeric(dt) and int(r.get(f"{i}_neg") or 0):
+                notes.append(f"{int(r[f'{i}_neg']):,} negative")
+            rows.append({"Column": c, "Type": str(dt), "Rows": total, "Empty": blank,
+                         "Empty %": round(100 * blank / total, 1) if total else 0.0,
+                         "Distinct": dist, "Lowest": None if r[f"{i}_min"] is None else fmt_value(r[f"{i}_min"]),
+                         "Highest": None if r[f"{i}_max"] is None else fmt_value(r[f"{i}_max"]),
+                         "Notes": "; ".join(notes)})
+        if progress:
+            progress(min(k + _BATCH, len(cols)), len(cols))
+    out = pl.DataFrame(rows, schema={"Column": pl.String, "Type": pl.String, "Rows": pl.Int64, "Empty": pl.Int64,
+                                     "Empty %": pl.Float64, "Distinct": pl.Int64, "Lowest": pl.String,
+                                     "Highest": pl.String, "Notes": pl.String})
+    return out
+
+
+def duplicate_rows(doc) -> int:
+    """Number of rows that repeat an earlier row exactly (compared through a hash of all columns)."""
+    lf = _base_lazy(doc).drop(RID)
+    h = _collect(doc, lf.select(pl.struct(pl.all()).hash().alias("h")).select(
+        pl.len().alias("n"), pl.col("h").n_unique().alias("u"))).row(0)
+    return int(h[0] - h[1])
+
+
+# ------------------------------------------------------------------ random sample
+def sample(doc, n=100_000, seed=1) -> pl.DataFrame:
+    """About n rows picked at random (the same rows for the same seed), read in one streaming pass."""
+    lf = _base_lazy(doc)
+    total = int(_collect(doc, lf.select(pl.len())).item())
+    if total <= n:
+        return _collect(doc, lf.drop(RID))
+    p = min(1.0, n / total * 1.15 + 5 * (n ** 0.5) / total)
+    limit = int(p * 2 ** 64) - 1
+    out = _collect(doc, lf.filter(pl.col(RID).hash(seed=seed) <= limit).drop(RID).head(n))
+    return out

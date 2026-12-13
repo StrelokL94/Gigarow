@@ -431,6 +431,8 @@ class DiskDocument(Document):
                 self.owned.discard(f)
 
     def _remember(self, st):
+        if not getattr(self, "_rec_depth", 0):
+            self.untracked = True          # a change a recipe cannot replay (typed cells, pasted values ...)
         self.undo_stack.append(st)
         del self.undo_stack[:-MAX_UNDO_DISK]
         self.redo_stack.clear()

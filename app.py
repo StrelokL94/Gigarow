@@ -1152,6 +1152,12 @@ class MainWindow(QMainWindow):
         A("zoom_in", "Zoom in", lambda: self.zoom_step(1), "Ctrl+=", icon="zoom-in")
         A("zoom_out", "Zoom out", lambda: self.zoom_step(-1), "Ctrl+_", icon="zoom-out")
         A("zoom_100", "100%", lambda: self.set_zoom(1.0), "Ctrl+Alt+0", icon="table")
+        A("project_light", "Small project files (link to the source CSV instead of copying its data)",
+          self.set_project_light, icon="settings", checkable=True,
+          tip="Projects save only the steps and a link to the source CSV; the file must stay where it is")
+        self.actions["project_light"].blockSignals(True)
+        self.actions["project_light"].setChecked(self.settings.value("project_light", "false") == "true")
+        self.actions["project_light"].blockSignals(False)
         A("dark", "Dark mode", self.toggle_dark, icon="settings", checkable=True)
         self.actions["dark"].blockSignals(True)
         self.actions["dark"].setChecked(self.settings.value("theme", "light") == "dark")
@@ -1185,6 +1191,10 @@ class MainWindow(QMainWindow):
           icon="copy-check")
         A("dup_show", "Show only duplicate rows", self.show_duplicates, icon="funnel")
         A("compare", "Compare two sheets…", self.compare_sheets, icon="git-compare")
+        A("quality", "Data quality report", self.quality_report, icon="list-checks",
+          tip="Per column: empty cells, distinct values, extra spaces, numbers stored as text, duplicates")
+        A("sample", "Random sample…", self.random_sample, icon="sparkles",
+          tip="Copy a random sample of the rows into a new sheet to explore quickly")
         A("sql", "SQL query…", self.sql_query, "Ctrl+Alt+Q", icon="square-terminal")
         A("pivot", "PivotTable…", self.pivot_designer, icon="table-properties")
         A("profile", "Column profile", self.toggle_profile, "Ctrl+Alt+P", icon="panel-right", checkable=True,
@@ -1248,7 +1258,7 @@ class MainWindow(QMainWindow):
         a = self.actions
         fm = QMenu(self)
         fm.setObjectName("FileMenu")
-        for k in ("new", "open", "open_opts", "recent", None, "save", "save_as", "save_project", "export_view", "export_workbook", "pdf",
+        for k in ("new", "open", "open_opts", "recent", None, "save", "save_as", "save_project", "project_light", "export_view", "export_workbook", "pdf",
                   None, "recipe_show", "recipe_apply", "schedule", None, "settings", "customize_ribbon", "shortcuts", None,
                   "close_tab", "quit"):
             if k == "recent":
@@ -1413,6 +1423,7 @@ class MainWindow(QMainWindow):
         g = p.group(tr("Analysis"))
         g.large(a["pivot"]); g.large(a["chart"]); g.small(a["group"], text=tr("Group by")); g.small(a["compare"], text=tr("Compare"))
         g.small(a["sql"], text=tr("SQL query")); g.end_column()
+        g.small(a["quality"], text=tr("Data quality")); g.small(a["sample"], text=tr("Random sample")); g.end_column()
         g = p.group(tr("Automation"))
         g.large(a["recipe_show"], text=tr("Recorded\nsteps")); g.large(a["recipe_apply"], text=tr("Apply\nrecipe"))
         g.large(a["schedule"], text=tr("Schedule\nrecipe"))
@@ -1500,7 +1511,7 @@ class MainWindow(QMainWindow):
     def error(self, msg):
         QMessageBox.warning(self, APP_NAME, tr(msg))
 
-    def run_task(self, label, fn, on_done=None):
+    def run_task(self, label, fn, on_done=None, cancellable=False):
         if self._busy:
             return
         label = tr(label)
@@ -1509,7 +1520,10 @@ class MainWindow(QMainWindow):
         dlg.setWindowTitle(APP_NAME)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.setMinimumDuration(0)
-        dlg.setCancelButton(None)
+        if not cancellable:
+            dlg.setCancelButton(None)
+        else:
+            dlg.setCancelButtonText(tr("Cancel"))
         dlg.hide()
         t0 = time.time()
         tick = QTimer(self)
@@ -1517,6 +1531,7 @@ class MainWindow(QMainWindow):
         tick.start(500)
         QTimer.singleShot(250, lambda: dlg.show() if self._busy else None)
         job = _Job(fn)
+        job.cancelled = False
         self._jobs.add(job)
 
         def finish():
@@ -1526,13 +1541,39 @@ class MainWindow(QMainWindow):
             self._jobs.discard(job)
             self.lbl_info.setToolTip(f"Last operation: {time.time() - t0:.2f} s")
 
+        def discard(res):                      # a cancelled task's result is thrown away (its files are cleaned up)
+            for d in (res if isinstance(res, (list, tuple)) else [res]):
+                d = d[0] if isinstance(d, tuple) and d else d
+                if getattr(d, "large", False) and hasattr(d, "close"):
+                    try:
+                        d.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+        def cancel():
+            if job.cancelled or not self._busy:
+                return
+            job.cancelled = True
+            finish()
+            hook, self._on_fail = getattr(self, "_on_fail", None), None
+            if hook:
+                hook()
+            self.statusBar().showMessage(tr("Cancelled."), 6000)
+
+        if cancellable:
+            dlg.canceled.connect(cancel)
+
         def ok(res):
+            if job.cancelled:
+                return discard(res)
             finish()
             self._on_fail = None
             if on_done:
                 on_done(res)
 
         def fail(msg):
+            if job.cancelled:
+                return
             finish()
             hook, self._on_fail = getattr(self, "_on_fail", None), None
             if hook:
@@ -1619,7 +1660,7 @@ class MainWindow(QMainWindow):
                     "cf_clear_all", "validation", "flash_fill", "fmt_bold", "fmt_italic", "fmt_underline", "fmt_left", "fmt_center", "fmt_right", "fmt_fg", "fmt_bg", "fmt_clear", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
                     "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
-                    "dup_show", "compare", "sql", "pivot")
+                    "dup_show", "compare", "sql", "pivot", "quality", "sample")
 
     def _update_enabled(self):
         has = self.tabs.count() > 0
@@ -2757,7 +2798,36 @@ class MainWindow(QMainWindow):
             summ = analysis.compare_summary(df)
             self._new_sheet_from(df, tr("Comparison"))
             self.statusBar().showMessage(tr("Comparison: ") + ", ".join(f"{tr(k)} {v:,}" for k, v in summ.items()), 15000)
-        self.run_task("Comparing…", lambda: analysis.compare(a, b, keys, show_same=same), done)
+        self.run_task("Comparing…", lambda: analysis.compare(a, b, keys, show_same=same), done, cancellable=True)
+
+    def quality_report(self):
+        import analysis
+        s = self.sheet()
+        if not s:
+            return
+        doc = s.doc
+
+        def work():
+            return analysis.quality(doc), analysis.duplicate_rows(doc)
+
+        def done(res):
+            df, dups = res
+            self._new_sheet_from(df, tr("Data quality"))
+            self.statusBar().showMessage(tr(f"Data quality: {df.height:,} columns checked, {dups:,} duplicate rows"),
+                                         15000)
+        self.run_task("Checking the data quality…", work, done, cancellable=True)
+
+    def random_sample(self):
+        import analysis
+        s = self.sheet()
+        if not s:
+            return
+        n, ok = QInputDialog.getInt(self, tr("Random sample"), tr("How many rows?"), min(100_000, max(1, s.doc.n_rows)),
+                                    1, 50_000_000)
+        if not ok:
+            return
+        self.run_task("Taking a random sample…", lambda: analysis.sample(s.doc, n),
+                      lambda df: self._new_sheet_from(df, tr("Sample")), cancellable=True)
 
     def sql_query(self):
         import analysis
@@ -2769,7 +2839,7 @@ class MainWindow(QMainWindow):
         if d.exec():
             q = d.query()
             self.run_task("Running the query…", lambda: analysis.run_sql(q, d.tables),
-                          lambda df: self._new_sheet_from(df, tr("Query result")))
+                          lambda df: self._new_sheet_from(df, tr("Query result")), cancellable=True)
 
     def pivot_designer(self):
         import analysis
@@ -3083,7 +3153,7 @@ class MainWindow(QMainWindow):
                             self.add_doc(doc)
                         if then:
                             then()
-                    self.run_task(f"Reading {base}…", read_tables, tables_opened)
+                    self.run_task(f"Reading {base}…", read_tables, tables_opened, cancellable=True)
                     return
 
             def opened(sheets):
@@ -3096,7 +3166,7 @@ class MainWindow(QMainWindow):
                     self.add_doc(doc)
                 if then:
                     then()
-            self.run_task(f"Reading {base}…", lambda: read_sheets(path), opened)
+            self.run_task(f"Reading {base}…", lambda: read_sheets(path), opened, cancellable=True)
             return
         if large is None:
             large = self._choose_mode(path, size)
@@ -3126,6 +3196,9 @@ class MainWindow(QMainWindow):
 
         def done(doc):
             doc.source = path
+            if large and getattr(doc, "query", None) is None and not path.lower().endswith((".parquet", ".pq")):
+                import dataclasses
+                doc.query = {"kind": "csv", "path": path, "opts": dataclasses.asdict(opts) if opts else {}}
             secs = time.time() - t_open
             if size > 0.02:
                 import largefile
@@ -3158,7 +3231,7 @@ class MainWindow(QMainWindow):
                 self._show_welcome_if_empty()
         self._on_fail = failed_cleanup
         what = "Preparing large-file mode (first time only)" if large else "Loading"
-        self.run_task(f"{what}: {os.path.basename(path)} ({size:.2f} GB)…", load, done)
+        self.run_task(f"{what}: {os.path.basename(path)} ({size:.2f} GB)…", load, done, cancellable=True)
 
     def _choose_mode(self, path, size_gb):
         """True = large-file mode, False = in memory, None = cancelled."""
@@ -3290,6 +3363,9 @@ class MainWindow(QMainWindow):
         self.save_as(view_only=True)
 
     # ---- project files (*.gigarow) and crash recovery
+    def set_project_light(self, on):
+        self.settings.setValue("project_light", "true" if on else "false")
+
     def save_project(self, path=None):
         import project
         if not self.tabs.count():
@@ -3313,7 +3389,7 @@ class MainWindow(QMainWindow):
             self._add_recent(path)
             self.update_status()
             self.statusBar().showMessage(tr(f"Project saved: {n} sheet(s) in {os.path.basename(path)}"), 8000)
-        self.run_task(f"Saving {os.path.basename(path)}…", lambda: project.save(path, items), done)
+        self.run_task(f"Saving {os.path.basename(path)}…", lambda: project.save(path, items, light=self.settings.value("project_light", "false") == "true"), done)
 
     def open_project(self, path, then=None):
         import project
@@ -3322,6 +3398,8 @@ class MainWindow(QMainWindow):
             for doc, state in items:
                 sh = self.add_doc(doc)
                 self.apply_sheet_state(sh, state)
+                if getattr(doc, "load_note", None) and getattr(doc, "query", None):
+                    QMessageBox.information(self, APP_NAME, doc.load_note)
             self._add_recent(path)
             if then:
                 then()

@@ -116,3 +116,25 @@ def test_refresh_keeps_the_project_file(win, qapp, tmp_path):
     _refresh(win, qapp)
     assert win.sheet().doc.n_rows == 3
     assert win.sheet().doc.project_path == str(tmp_path / "my.gigarow")
+
+
+def test_refresh_of_a_large_file_stays_in_large_mode_and_keeps_steps(win, qapp, tmp_path):
+    p = tmp_path / "big.csv"
+    p.write_text("city,n,x\na,1,9\nb,2,8\nc,3,7\n")
+    win.open_file(str(p), large=True)
+    for _ in range(100):
+        _wait(qapp, 2)
+        if win.sheet() is not None and win.sheet().doc.n_rows:
+            break
+    s = win.sheet()
+    assert getattr(s.doc, "large", False)
+    s.doc.rename_column("n", "Amount")
+    s.doc.add_formula_column("dbl", "=[Amount]*2")
+    s.doc.dirty = False
+    p.write_text("city,n,x\na,1,9\nb,2,8\nc,3,7\nd,4,6\n")
+    _refresh(win, qapp)
+    s = win.sheet()
+    assert getattr(s.doc, "large", False), "a big file must not be loaded into memory by a refresh"
+    assert s.doc.n_rows == 4
+    assert s.doc.columns == ["city", "Amount", "x", "dbl"], s.doc.columns
+    assert s.doc.cell_value(3, "dbl") == 8

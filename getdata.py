@@ -1300,7 +1300,7 @@ class GetData:
         m = self.main
         s = m.sheet()
         spec = getattr(s.doc, "query", None) if s else None
-        if spec is None and s and s.doc.path and os.path.exists(s.doc.path) and not getattr(s.doc, "large", False):
+        if spec is None and s and s.doc.path and os.path.exists(s.doc.path):
             spec = {"kind": "csv", "path": s.doc.path, "opts": {}} if not s.doc.path.lower().endswith(
                 PARQUET_EXT) else None
         if not spec:
@@ -1321,6 +1321,16 @@ class GetData:
         want = getattr(old, "query_title", None)
 
         def work():                                   # in the background: load, build the sheet, replay the steps
+            if getattr(old, "large", False) and spec["kind"] == "csv":
+                # a big file is converted again into the on-disk cache (never loaded into memory as a whole)
+                from largefile import DiskDocument
+                doc = DiskDocument.open(spec["path"], LoadOptions(**spec.get("opts", {})))
+                doc.title, doc.query, doc.query_title = old.title, spec, want
+                doc.source = spec["path"]
+                for attr in ("project_path",):
+                    if getattr(old, attr, None):
+                        setattr(doc, attr, getattr(old, attr))
+                return doc, self._replay_layout(doc, keep)
             frames = load(spec, pwd)
             title, df = next((f for f in frames if f[0] == want), frames[0])
             doc = Document(df, title=old.title, path=old.path)
@@ -1346,7 +1356,7 @@ class GetData:
             if skipped:
                 QMessageBox.information(m, tr("Refresh"), tr("These steps no longer fit the refreshed data and were "
                                         "skipped:") + "\n\n" + "\n".join(f"{n}. {d}\n    {why}" for n, d, why in skipped))
-        m.run_task(f"Refreshing {s.doc.title}…", work, done)
+        m.run_task(f"Refreshing {s.doc.title}…", work, done, cancellable=True)
 
     # ---- what a refresh keeps (like the applied steps of a Power Query)
     def _layout_snapshot(self, s):
@@ -1389,4 +1399,4 @@ class GetData:
             pwd, ok = QInputDialog.getText(m, tr("Connect"), tr("Password for the database:"), QLineEdit.Password)
             if not ok:
                 return
-        m.run_task(f"Loading {describe(spec)}…", lambda: load(spec, pwd), lambda fr: self._add_frames(fr, spec))
+        m.run_task(f"Loading {describe(spec)}…", lambda: load(spec, pwd), lambda fr: self._add_frames(fr, spec), cancellable=True)
