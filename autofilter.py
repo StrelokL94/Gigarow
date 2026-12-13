@@ -123,8 +123,31 @@ def _collect(doc, lf):
     return fn(lf) if fn else lf.collect()
 
 
+_VALUES_CACHE: dict = {}          # (document state, column, filters, search) -> answer; opened again = instant
+
+
+def _state_key(doc):
+    return (id(doc), getattr(doc, "version", 0), getattr(doc, "cache", None), len(getattr(doc, "overlay", ()) or ()),
+            len(getattr(doc, "steps", ()) or ()), getattr(doc, "stale_formulas", False),
+            getattr(getattr(doc, "base", None), "height", None))
+
+
 def column_values(doc, col, where: str = "", search: str = "", limit: int = LIMIT) -> dict:
-    """Distinct values of col among the rows that pass `where` (the other columns' filters)."""
+    """Distinct values of col among the rows that pass `where` (the other columns' filters).
+    The answer is remembered until the data changes, so opening the same drop-down again is instant."""
+    key = (_state_key(doc), col, where, search, limit)
+    hit = _VALUES_CACHE.get(key)
+    if hit is not None:
+        _VALUES_CACHE[key] = _VALUES_CACHE.pop(key)          # most recently used goes last
+        return {"values": list(hit["values"]), "blanks": hit["blanks"], "truncated": hit["truncated"]}
+    out = _column_values(doc, col, where, search, limit)
+    _VALUES_CACHE[key] = out
+    while len(_VALUES_CACHE) > 48:
+        _VALUES_CACHE.pop(next(iter(_VALUES_CACHE)))
+    return out
+
+
+def _column_values(doc, col, where, search, limit) -> dict:
     lf = _base_lazy(doc)
     if where:
         expr, _ = doc.compile(where)

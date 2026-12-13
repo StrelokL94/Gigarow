@@ -38,6 +38,7 @@ from formula import FormulaError, compile_formula_ex, is_spill_formula
 from recipes import recorded
 from version import APP_ID
 
+SORT_BUDGET = int(os.environ.get("GIGAROW_SORT_MB", "256")) * 1024 ** 2   # working memory of one sort bucket
 ROW_GROUP = 50_000
 U32MAX = 4_294_967_295
 MAX_UNDO_DISK = 3
@@ -712,7 +713,15 @@ class DiskDocument(Document):
             if self.overlay or comp.has_agg:
                 # edits pending, or the formula needs other rows (lookups, SUM ...): computing it for every screen
                 # would repeat the whole job each time you scroll, so calculate it once and keep the values
-                self._rewrite(lambda lf: lf.with_columns(expr.alias(name)))
+                lf = self._plan(overlay=True)
+                need = [c for c in comp.deps if c in self.columns]
+                try:
+                    # the answer is worked out from the columns the formula reads (not the whole wide table),
+                    # then streamed into the new data file next to everything else
+                    ser = collect(lf.select(need + [RID]).select(expr.alias(name))).get_column(name)
+                    self._rewrite(lambda lf2: lf2.with_columns(ser))
+                except Exception:  # noqa: BLE001  anything unusual: the plain way
+                    self._rewrite(lambda lf2: lf2.with_columns(expr.alias(name)))
             else:     # computed on the fly, only for the rows you look at
                 self._add_step(lambda lf, e=expr, nm=name: lf.with_columns(e.alias(nm)))
             self.formulas[name] = text if text.strip().startswith("=") else "=" + text.strip()
@@ -742,6 +751,16 @@ class DiskDocument(Document):
         if not self.filter_text and not self.sort_spec:
             self.view_path, self.view_idx, self.view_n = None, None, 0
             return
+        # the same sort/filter on the same data comes back at once (the earlier result is still on disk)
+        memo = getattr(self, "_view_memo", None)
+        if memo is None:
+            memo = self._view_memo = {}
+        key = None if (self.overlay or self.formulas or self.stale_formulas) else (
+            self.cache, tuple(map(id, self.steps)), self.filter_text, tuple(self.sort_spec))
+        if key is not None and key in memo and os.path.exists(memo[key][0]):
+            out, n = memo[key]
+            self.view_path, self.view_from, self.view_idx, self.view_n = out, len(self.steps), True, n
+            return
         if self.sort_spec:
             out = self._external_sort(self._filtered_lazy(), self.sort_spec)
         else:
@@ -750,6 +769,8 @@ class DiskDocument(Document):
             self._filtered_lazy().sink_parquet(out, row_group_size=ROW_GROUP)
         self.view_path, self.view_from, self.view_idx = out, len(self.steps), True
         self.view_n = collect(self._view_scan().select(pl.len())).item()
+        if key is not None:
+            memo[key] = (out, self.view_n)
 
     def _external_sort(self, lf, spec):
         """Sample sort on disk. Rows are split into ordered buckets using boundaries taken from a
@@ -760,7 +781,7 @@ class DiskDocument(Document):
         filt = self._filter_expr()
         n = self._total
         bytes_per_row = max(64, os.path.getsize(self.cache) / max(1, n) * 6)
-        budget = max(128 * 1024 ** 2, available_ram_bytes() // 8)
+        budget = max(128 * 1024 ** 2, min(available_ram_bytes() // 8, SORT_BUDGET))
         bucket_rows = max(50_000, int(budget / bytes_per_row))
         chunk = min(bucket_rows, 1_000_000)
         n_buckets = max(1, math.ceil(n / bucket_rows))
@@ -1040,13 +1061,24 @@ class DiskDocument(Document):
         mask = pl.any_horizontal([self._match_expr(c, text, case, whole) for c in cols]).fill_null(False)
         src = self._source(overlay=True).with_row_index("__pos")
 
-        def first(after):
-            r = collect(src.filter(mask & (pl.col("__pos") > after)).select("__pos").head(1))
-            return int(r.item()) if r.height else None
+        total = self.n_rows
+
+        def first(after, stop=None):
+            """First matching position after `after`: looks at a slice at a time (small ones first), so a hit
+            near the cursor comes back at once and the rest of the file is read only when needed."""
+            lo, size = after + 1, 50_000
+            end = total if stop is None else min(stop, total)
+            while lo < end:
+                r = collect(src.slice(lo, min(size, end - lo)).filter(mask).select("__pos").head(1))
+                if r.height:
+                    return int(r.item())
+                lo += size
+                size = min(size * 4, 4_000_000)
+            return None
 
         pos = first(start_pos)
-        if pos is None:
-            pos = first(-1)
+        if pos is None and start_pos >= 0:
+            pos = first(-1, start_pos + 1)
         if pos is None:
             return None
         row = self._source(overlay=True).slice(pos, 1).collect()

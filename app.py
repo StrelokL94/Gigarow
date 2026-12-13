@@ -31,6 +31,7 @@ from engine import (AGG_FUNCS, JOIN_HOWS, ROWS_COL, TYPE_CHOICES, Document, Load
                     is_numeric, peek_columns)
 from formula import FUNCTION_HELP, FormulaError, col_letter, letters_to_index
 from i18n import ct, tr, untr
+import bigtools
 import fill
 import ui_kit
 from formula_ui import FormulaAssist, InsertFunctionDialog, as_entry, close_parens
@@ -1195,6 +1196,12 @@ class MainWindow(QMainWindow):
           tip="Per column: empty cells, distinct values, extra spaces, numbers stored as text, duplicates")
         A("sample", "Random sample…", self.random_sample, icon="sparkles",
           tip="Copy a random sample of the rows into a new sheet to explore quickly")
+        A("split_file", "Split into several files…", self.split_file, icon="split",
+          tip="Cut the sheet into files of N rows each, or one file per value of a column")
+        A("by_date", "Group by date…", self.group_by_date, icon="calendar-days",
+          tip="Totals per day, week, month, quarter or year")
+        A("match_names", "Match names…", self.match_names, icon="spell-check",
+          tip="Match company or person names written differently (Ltd, GmbH, accents, capitals)")
         A("sql", "SQL query…", self.sql_query, "Ctrl+Alt+Q", icon="square-terminal")
         A("pivot", "PivotTable…", self.pivot_designer, icon="table-properties")
         A("profile", "Column profile", self.toggle_profile, "Ctrl+Alt+P", icon="panel-right", checkable=True,
@@ -1423,7 +1430,8 @@ class MainWindow(QMainWindow):
         g = p.group(tr("Analysis"))
         g.large(a["pivot"]); g.large(a["chart"]); g.small(a["group"], text=tr("Group by")); g.small(a["compare"], text=tr("Compare"))
         g.small(a["sql"], text=tr("SQL query")); g.end_column()
-        g.small(a["quality"], text=tr("Data quality")); g.small(a["sample"], text=tr("Random sample")); g.end_column()
+        g.small(a["quality"], text=tr("Data quality")); g.small(a["sample"], text=tr("Random sample")); g.small(a["by_date"], text=tr("Group by date")); g.end_column()
+        g.small(a["split_file"], text=tr("Split file")); g.small(a["match_names"], text=tr("Match names")); g.end_column()
         g = p.group(tr("Automation"))
         g.large(a["recipe_show"], text=tr("Recorded\nsteps")); g.large(a["recipe_apply"], text=tr("Apply\nrecipe"))
         g.large(a["schedule"], text=tr("Schedule\nrecipe"))
@@ -1511,7 +1519,7 @@ class MainWindow(QMainWindow):
     def error(self, msg):
         QMessageBox.warning(self, APP_NAME, tr(msg))
 
-    def run_task(self, label, fn, on_done=None, cancellable=False):
+    def run_task(self, label, fn, on_done=None, cancellable=False, watch=None):
         if self._busy:
             return
         label = tr(label)
@@ -1527,7 +1535,15 @@ class MainWindow(QMainWindow):
         dlg.hide()
         t0 = time.time()
         tick = QTimer(self)
-        tick.timeout.connect(lambda: dlg.setLabelText(tr(f"{label}\n{time.time() - t0:.0f} s – using all CPU cores")))
+        def tick_label():
+            extra = ""
+            if watch:                              # a file being written: show how much of it exists so far
+                done_b = sum(os.path.getsize(p) for p in watch if os.path.isfile(p))
+                if done_b:
+                    extra = f" – {done_b / 1024 ** 3:.2f} GB written" if done_b > 1024 ** 3 else \
+                        f" – {done_b / 1024 ** 2:.0f} MB written"
+            dlg.setLabelText(tr(f"{label}\n{time.time() - t0:.0f} s{extra or ' – using all CPU cores'}"))
+        tick.timeout.connect(tick_label)
         tick.start(500)
         QTimer.singleShot(250, lambda: dlg.show() if self._busy else None)
         job = _Job(fn)
@@ -1660,7 +1676,7 @@ class MainWindow(QMainWindow):
                     "cf_clear_all", "validation", "flash_fill", "fmt_bold", "fmt_italic", "fmt_underline", "fmt_left", "fmt_center", "fmt_right", "fmt_fg", "fmt_bg", "fmt_clear", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
                     "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
-                    "dup_show", "compare", "sql", "pivot", "quality", "sample")
+                    "dup_show", "compare", "sql", "pivot", "quality", "sample", "split_file", "by_date", "match_names")
 
     def _update_enabled(self):
         has = self.tabs.count() > 0
@@ -2829,6 +2845,68 @@ class MainWindow(QMainWindow):
         self.run_task("Taking a random sample…", lambda: analysis.sample(s.doc, n),
                       lambda df: self._new_sheet_from(df, tr("Sample")), cancellable=True)
 
+    def split_file(self):
+        import bigtools
+        from bigtools_ui import SplitDialog
+        s = self.sheet()
+        if not s:
+            return
+        d = SplitDialog(self, s.doc)
+        if not d.exec():
+            return
+        v = d.values()
+        if not v["folder"]:
+            return self.error("Pick the folder where the files should go.")
+        doc = s.doc
+
+        def work():
+            if v["by_column"]:
+                return bigtools.split_by_column(doc, v["folder"], v["column"], v["fmt"], v["view_only"])
+            return bigtools.split_rows(doc, v["folder"], v["rows"], v["fmt"], v["view_only"])
+
+        def done(paths):
+            self.statusBar().showMessage(tr(f"{len(paths):,} files written to {v['folder']}"), 15000)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(v["folder"]))
+        self.run_task("Splitting the file…", work, done, cancellable=True)
+
+    def group_by_date(self):
+        import bigtools
+        from bigtools_ui import PeriodDialog
+        s = self.sheet()
+        if not s:
+            return
+        d = PeriodDialog(self, s.doc)
+        if not d.exec():
+            return
+        col, period, aggs, fill_gaps, view_only = d.values()
+        doc = s.doc
+
+        def done(res):
+            df, bad = res
+            self._new_sheet_from(df, tr(f"By {period.lower()}"))
+            if bad:
+                self.statusBar().showMessage(tr(f"{bad:,} rows have no readable date and were left out."), 15000)
+        self.run_task("Grouping by date…", lambda: bigtools.period_summary(doc, col, period, aggs, fill_gaps, view_only),
+                      done, cancellable=True)
+
+    def match_names(self):
+        import bigtools
+        from bigtools_ui import MatchDialog
+        sheets = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        if not sheets:
+            return
+        d = MatchDialog(self, sheets, self.sheet())
+        if not d.exec():
+            return
+        da, ac, db, bc, ret, typo, same = d.values()
+        if same:
+            return self.run_task("Looking for names written in several ways…", lambda: bigtools.similar_names(da, ac),
+                                 lambda df: self._new_sheet_from(df, tr("Same name, different spelling")),
+                                 cancellable=True)
+        self.run_task("Matching names…",
+                      lambda: bigtools.fuzzy_lookup(da, ac, db, bc, ret, 0.88 if typo else 0.0),
+                      lambda df: self._new_sheet_from(df, tr("Name matches")), cancellable=True)
+
     def sql_query(self):
         import analysis
         from tools_ui import SqlDialog
@@ -3494,7 +3572,8 @@ class MainWindow(QMainWindow):
         if path.lower().endswith(".xlsx"):          # column widths, hidden columns and frozen panes go into the workbook
             g = s.grid
             s.doc.xlsx_view = {"hidden": set(g.hidden), "colw": dict(g.colw), "frozen": (g.frozen_rows, g.frozen_cols)}
-        self.run_task(f"Saving {os.path.basename(path)}…", lambda: s.doc.save(path, view_only, sep, bom), done)
+        self.run_task(f"Saving {os.path.basename(path)}…", lambda: s.doc.save(path, view_only, sep, bom), done,
+                      watch=[path + ".tmp-gigarow", path + ".tmp-gigarow.body"])
 
     def export_workbook(self):
         """All open sheets into one Excel workbook (one worksheet each)."""
@@ -3777,8 +3856,23 @@ class MainWindow(QMainWindow):
         if not d.exec() or not d.path.text() or not ct(d.rkey):
             return
         args = (d.path.text(), ct(d.lkey), ct(d.rkey), JOIN_HOWS[ct(d.how)])
-        self._doc_task("Merging files…", lambda: s.doc.join(*args),
-                       lambda n: self.statusBar().showMessage(f"Merged – {n:,} rows now.", 8000))
+        doc = s.doc
+
+        def previewed(r):
+            msg = (f"{r['matched']:,} of {r['left_rows']:,} rows here find a partner in the other file "
+                   f"({r['unmatched']:,} do not).\nThe result will have {r['result_rows']:,} rows.")
+            if r["duplicate_keys_in_other"]:
+                msg += (f"\n\nCareful: {r['duplicate_keys_in_other']:,} keys appear more than once in the other file, "
+                        "so some rows will be repeated.")
+            warn = bigtools.memory_warning(r["right_rows"], 4, "This merge")
+            if warn:
+                msg += "\n\n" + warn
+            if QMessageBox.question(self, APP_NAME, msg + "\n\nDo the merge?") != QMessageBox.Yes:
+                return
+            self._doc_task("Merging files…", lambda: doc.join(*args),
+                           lambda n: self.statusBar().showMessage(f"Merged – {n:,} rows now.", 8000))
+        self.run_task("Checking the merge…", lambda: bigtools.join_preview(doc, *args[:3], args[3]), previewed,
+                      cancellable=True)
 
     def column_stats(self):
         col = self.current_col()
