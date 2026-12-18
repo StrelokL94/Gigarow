@@ -18,7 +18,9 @@ import urllib.request
 from html.parser import HTMLParser
 
 import polars as pl
-from PySide6.QtCore import QObject, Qt, Signal
+
+import query
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
                                QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                                QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
@@ -215,7 +217,7 @@ def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None, by_
 def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_position=False):
     """Folders too big for memory: every file is converted on disk, then streamed into one Parquet file
     and opened in large-file mode."""
-    from largefile import DiskDocument, _new_path, convert_to_cache
+    from largefile import ROW_GROUP, DiskDocument, _new_path, convert_to_cache
     from engine import RID
     scans = []
     template = None
@@ -245,8 +247,12 @@ def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_positio
     if add_name:
         names = combined.collect_schema().names()
         combined = combined.select(["Source.Name"] + [c for c in names if c != "Source.Name"])
-    combined.sink_parquet(out)
-    return DiskDocument.open(out)
+    # one pass: the combined rows are written once, already numbered (no second conversion); unchanged files
+    # come from their cached copies, so a refresh only reads the files that are new or changed
+    combined.with_row_index(RID).sink_parquet(out, row_group_size=ROW_GROUP)
+    doc = DiskDocument(out, path=None, title=os.path.basename(os.path.dirname(files[0])) if files else "folder")
+    doc.owned.add(out)
+    return doc
 
 
 class _Tables(HTMLParser):
@@ -492,6 +498,9 @@ def load(spec: dict, password: str | None = None):
     if k == "odbc":
         cs = spec["conn"] + (f";PWD={password}" if password else "")
         return [(spec["title"], read_odbc(cs, spec["query"]))]
+    if k == "db":
+        import dbsource
+        return [(spec["title"], dbsource.read(spec, password, spec["query"]))]
     if k == "web":
         path, kind = fetch_url(spec["url"])
         try:
@@ -530,6 +539,11 @@ def describe(spec: dict) -> str:
         return spec["url"]
     if k == "odbc":
         return re.sub(r"(?i)(pwd|password)=[^;]*", r"\1=***", spec["conn"])
+    if k == "db":
+        import dbsource
+        return dbsource.describe(spec)
+    if k == "cloud":
+        return spec["url"]
     return k
 
 
@@ -1046,13 +1060,77 @@ class OdbcDialog(QDialog):
         return ";".join(parts), pwd
 
 
+class DbDialog(QDialog):
+    """From database (built in): PostgreSQL, MySQL / MariaDB, SQL Server – no driver to install."""
+
+    def __init__(self, parent, last=None):
+        import dbsource
+        super().__init__(parent)
+        self.setWindowTitle(tr("From database"))
+        self.resize(520, 330)
+        f = QFormLayout(self)
+        self.engine = QComboBox()
+        self.engine.addItems(list(dbsource.ENGINES))
+        self.host = QLineEdit()
+        self.host.setPlaceholderText("localhost  or  db.example.com")
+        self.port = QLineEdit()
+        self.database = QLineEdit()
+        self.user = QLineEdit()
+        self.password = QLineEdit()
+        self.password.setEchoMode(QLineEdit.Password)
+        self.ssl = QCheckBox(tr("Encrypted connection (SSL)"))
+        f.addRow(tr("Database type:"), self.engine)
+        f.addRow(tr("Server:"), self.host)
+        f.addRow(tr("Port:"), self.port)
+        f.addRow(tr("Database:"), self.database)
+        f.addRow(tr("User name:"), self.user)
+        f.addRow(tr("Password:"), self.password)
+        f.addRow(self.ssl)
+        note = QLabel(tr("No driver needed. Big results are read in batches straight to disk and open in large-file "
+                         "mode. The password is used for this connection only and is never saved."))
+        note.setWordWrap(True)
+        note.setObjectName("FilterInfo")
+        f.addRow(note)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText(tr("Connect"))
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+        self.engine.currentIndexChanged.connect(self._port)
+        if last:
+            name = next((k for k, v in dbsource.ENGINES.items() if v[0] == last.get("engine")), None)
+            if name:
+                self.engine.setCurrentText(name)
+            self.host.setText(last.get("host", ""))
+            self.database.setText(last.get("database", ""))
+            self.user.setText(last.get("user", ""))
+            self.ssl.setChecked(bool(last.get("ssl")))
+            self.port.setText(str(last.get("port", "")))
+        else:
+            self._port()
+
+    def _port(self, *_):
+        import dbsource
+        self.port.setText(str(dbsource.ENGINES[self.engine.currentText()][1]))
+
+    def params(self):
+        import dbsource
+        port = self.port.text().strip()
+        return {"kind": "db", "engine": dbsource.ENGINES[self.engine.currentText()][0],
+                "host": self.host.text().strip() or "localhost", "port": int(port) if port.isdigit() else 0,
+                "database": self.database.text().strip(), "user": self.user.text().strip(),
+                "ssl": self.ssl.isChecked()}
+
+
 class WebDialog(QDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowTitle(tr("From Web"))
         self.resize(620, 150)
         v = QVBoxLayout(self)
-        v.addWidget(QLabel(tr("Address of a CSV, Excel, JSON or Parquet file, or of a web page with tables:")))
+        v.addWidget(QLabel(tr("Address of a CSV, Excel, JSON or Parquet file, or of a web page with tables.\n"
+                              "Google Drive, Dropbox and OneDrive share links work too, and cloud storage "
+                              "(s3://…, gs://…, az://…) for CSV and Parquet files:")))
         self.url = QLineEdit()
         self.url.setPlaceholderText("https://example.com/data.csv")
         v.addWidget(self.url)
@@ -1187,7 +1265,16 @@ class GetData:
         d = WebDialog(m)
         if not d.exec() or not d.url.text().strip():
             return
-        url = d.url.text().strip()
+        import dbsource
+        url = dbsource.direct_link(d.url.text().strip())
+        if dbsource.is_cloud(url):
+            spec = {"kind": "cloud", "url": url, "title": url.rstrip("/").split("/")[-1] or url}
+
+            def opened(doc):
+                doc.query, doc.query_title = spec, spec["title"]
+                m.add_doc(doc)
+                self._remember(spec)
+            return m.run_task(f"Copying {url}…", lambda: self.cloud_doc(spec), opened, cancellable=True)
 
         def got(res):
             path, kind = res
@@ -1226,6 +1313,13 @@ class GetData:
                 _rm(path)
             self._add_frames(frames, spec)
         m.run_task(f"Downloading {url}…", lambda: fetch_url(url), got)
+
+    @staticmethod
+    def cloud_doc(spec):
+        import dbsource
+        local = dbsource.fetch_cloud(spec["url"])
+        n = pl.scan_parquet(local).select(pl.len()).collect().item()
+        return dbsource.open_result(local, n, spec["title"])
 
     def sqlite(self):
         m = self.main
@@ -1280,10 +1374,55 @@ class GetData:
             specs = [{"kind": "odbc", "conn": conn, "query": q_, "title": f"{dbname} – {tr('Query')}"}] if q_ else \
                 [{"kind": "odbc", "conn": conn, "query": table_query(t, dialect), "title": f"{dbname} – {t}"}
                  for t in nav.chosen()]
-            for spec in specs:
-                m.run_task(f"Reading {spec['title']}…", lambda spec=spec: load(spec, pwd),
-                           lambda fr, spec=spec: self._add_frames(fr, spec))
+            self._load_db_specs(specs, pwd)
         m.run_task("Connecting…", lambda: odbc_tables(full), listed)
+
+    def database(self):
+        """From database (built in): pick tables or write a query, then the rows stream to disk."""
+        import json
+
+        import dbsource
+        m = self.main
+        try:
+            last = json.loads(m.settings.value("last_db", "") or "{}")
+        except ValueError:
+            last = {}
+        d = DbDialog(m, last)
+        if not d.exec():
+            return
+        p, pwd = d.params(), d.password.text()
+        m.settings.setValue("last_db", json.dumps(p))
+        eng = p["engine"]
+
+        def listed(names):
+            nav = NavigatorDialog(
+                m, "Navigator", names,
+                lambda t: dbsource.read(p, pwd, dbsource.table_query(t, eng), PREVIEW_ROWS),
+                multi=True, sql_fn=lambda q_: dbsource.read(p, pwd, q_, PREVIEW_ROWS))
+            if not nav.exec():
+                return
+            q_ = nav.query_text()
+            name = p["database"] or p["host"]
+            specs = [dict(p, query=q_, title=f"{name} – {tr('Query')}", incremental="")] if q_ else \
+                [dict(p, query=dbsource.table_query(t, eng), title=f"{name} – {t}", incremental="")
+                 for t in nav.chosen()]
+            self._load_db_specs(specs, pwd)
+        m.run_task("Connecting…", lambda: dbsource.tables(p, pwd), listed, cancellable=True)
+
+    def _load_db_specs(self, specs, pwd):
+        """Read each query into its own sheet, one after the other (rows stream to disk while they arrive)."""
+        import dbsource
+        m = self.main
+        if not specs:
+            return
+        spec, rest = specs[0], specs[1:]
+
+        def done(doc):
+            m.add_doc(doc)
+            self._remember(spec)
+            if rest:
+                QTimer.singleShot(0, lambda: self._load_db_specs(rest, pwd))
+        m.run_task(f"Reading {spec['title']}…", lambda: dbsource.load_doc(spec, pwd), done, cancellable=True)
 
     def clipboard(self):
         from PySide6.QtWidgets import QApplication
@@ -1296,67 +1435,67 @@ class GetData:
         m.add_doc(doc)
 
     # ---- refresh
-    def refresh(self):
+    def refresh(self, sheet=None, then=None, quiet=False):
+        """Data ▸ Refresh: load the source again and replay the applied steps (Power Query's Refresh)."""
         m = self.main
-        s = m.sheet()
-        spec = getattr(s.doc, "query", None) if s else None
-        if spec is None and s and s.doc.path and os.path.exists(s.doc.path):
-            spec = {"kind": "csv", "path": s.doc.path, "opts": {}} if not s.doc.path.lower().endswith(
-                PARQUET_EXT) else None
-        if not spec:
-            return m.error("This sheet was not loaded from a data source that can be refreshed.")
-        if s.doc.dirty and QMessageBox.question(
-                m, tr("Refresh"), tr("Refreshing loads the source again and replaces your unsaved changes in this "
-                                     "sheet. Continue?")) != QMessageBox.Yes:
+        s = sheet or m.sheet()
+        if not s:
             return
-        pwd = None
-        if spec["kind"] == "odbc" and "trusted_connection=yes" not in spec["conn"].lower() and "dsn=" not in spec["conn"].lower():
-            from PySide6.QtWidgets import QInputDialog
-            pwd, ok = QInputDialog.getText(m, tr("Refresh"), tr("Password for the database:"), QLineEdit.Password)
+        if not query.spec_of(s.doc):
+            return m.error("This sheet was not loaded from a data source that can be refreshed.")
+        if getattr(s.doc, "untracked", False) and not quiet and QMessageBox.question(
+                m, tr("Refresh"), tr("Refreshing loads the source again and replaces the cells you changed by hand "
+                                     "in this sheet (the recorded steps are kept). Continue?")) != QMessageBox.Yes:
+            return
+        self.rebuild(s, [dict(st) for st in getattr(s.doc, "recipe", [])], then=then, quiet=quiet)
+
+    def ask_password(self, spec, title="Refresh"):
+        """(ok, password) – asked again on every refresh, never saved."""
+        import dbsource
+        if not dbsource.needs_password(spec):
+            return True, None
+        from PySide6.QtWidgets import QInputDialog
+        pwd, ok = QInputDialog.getText(self.main, tr(title), tr("Password for the database:") + "\n" +
+                                       query.describe_source(spec), QLineEdit.Password)
+        return ok, pwd
+
+    def rebuild(self, s, steps, spec=None, pwd=None, then=None, quiet=False):
+        """Rebuild sheet s from its source with `steps` (Refresh, or after the applied steps were edited)."""
+        m = self.main
+        spec = spec or query.spec_of(s.doc)
+        if pwd is None:
+            ok, pwd = self.ask_password(spec)
             if not ok:
                 return
-
         keep = self._layout_snapshot(s)
         old = s.doc
-        want = getattr(old, "query_title", None)
 
-        def work():                                   # in the background: load, build the sheet, replay the steps
-            if getattr(old, "large", False) and spec["kind"] == "csv":
-                # a big file is converted again into the on-disk cache (never loaded into memory as a whole)
-                from largefile import DiskDocument
-                doc = DiskDocument.open(spec["path"], LoadOptions(**spec.get("opts", {})))
-                doc.title, doc.query, doc.query_title = old.title, spec, want
-                doc.source = spec["path"]
-                for attr in ("project_path",):
-                    if getattr(old, attr, None):
-                        setattr(doc, attr, getattr(old, attr))
-                return doc, self._replay_layout(doc, keep)
-            frames = load(spec, pwd)
-            title, df = next((f for f in frames if f[0] == want), frames[0])
-            doc = Document(df, title=old.title, path=old.path)
-            doc.query = spec
-            doc.query_title = want or title
-            for attr in ("project_path", "source"):          # a refreshed sheet still belongs to its project file
-                if getattr(old, attr, None):
-                    setattr(doc, attr, getattr(old, attr))
-            return doc, self._replay_layout(doc, keep)
+        def work():                                   # in the background: load, then the steps in one pass
+            return query.rebuild(old, steps, keep["order"], pwd, spec)
 
         def done(res):
-            doc, skipped = res
+            doc, skipped, rep = res
             if getattr(old, "large", False):
                 old.close()
             s.doc = doc
             s.grid._page = None
             self._restore_view(s, keep, doc)
             m.after_change(s)
-            msg = tr(f"Refreshed: {doc.n_rows:,} rows") + (f" – {len(keep['steps'])} steps kept" if keep["steps"] else "")
+            msg = tr(f"Refreshed: {doc.n_rows:,} rows") + (f" – {len(steps)} steps" if steps else "")
+            if rep["rows_before"] is not None and rep["rows_after"] != rep["rows_before"]:
+                d = rep["rows_after"] - rep["rows_before"]
+                msg += f" ({'+' if d > 0 else ''}{d:,} rows)"
             if skipped:
                 msg += f" ({len(skipped)} skipped)"
-            m.statusBar().showMessage(msg, 8000)
-            if skipped:
-                QMessageBox.information(m, tr("Refresh"), tr("These steps no longer fit the refreshed data and were "
-                                        "skipped:") + "\n\n" + "\n".join(f"{n}. {d}\n    {why}" for n, d, why in skipped))
-        m.run_task(f"Refreshing {s.doc.title}…", work, done, cancellable=True)
+            m.statusBar().showMessage(msg, 10000)
+            m.last_report = rep
+            notable = skipped or rep["missing_columns"] or rep["errors"]
+            if notable and not quiet:
+                QMessageBox.information(m, tr("Refresh"), tr("Refreshed. What changed:") + "\n\n" +
+                                        query.report_text(rep))
+            if then:
+                then(doc)
+        m.run_task(f"Refreshing {s.doc.title}…", work, done, background=old)
 
     # ---- what a refresh keeps (like the applied steps of a Power Query)
     def _layout_snapshot(self, s):
@@ -1394,9 +1533,17 @@ class GetData:
         if spec["kind"] == "csv":
             return m.open_file(spec["path"], LoadOptions(**spec.get("opts", {})))
         pwd = None
-        if spec["kind"] == "odbc" and "trusted_connection=yes" not in spec["conn"].lower():
+        import dbsource
+        if dbsource.needs_password(spec):
             from PySide6.QtWidgets import QInputDialog
             pwd, ok = QInputDialog.getText(m, tr("Connect"), tr("Password for the database:"), QLineEdit.Password)
             if not ok:
                 return
+        if spec["kind"] in ("db", "odbc"):
+            return self._load_db_specs([spec], pwd)
+        if spec["kind"] == "cloud":
+            def opened(doc):
+                doc.query, doc.query_title = spec, spec["title"]
+                m.add_doc(doc)
+            return m.run_task(f"Copying {spec['url']}…", lambda: self.cloud_doc(spec), opened, cancellable=True)
         m.run_task(f"Loading {describe(spec)}…", lambda: load(spec, pwd), lambda fr: self._add_frames(fr, spec), cancellable=True)

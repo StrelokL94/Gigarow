@@ -7,7 +7,8 @@ from PyInstaller.utils.hooks import collect_all
 datas = [(os.path.join(ROOT, f), ".") for f in ("THIRD_PARTY_NOTICES.txt", "LICENSE")]
 datas += [(os.path.join(ROOT, "licenses"), "licenses"), (os.path.join(ROOT, "assets"), "assets")]
 binaries, hidden = [], ["PySide6.QtCharts", "PySide6.QtSvg", "PySide6.QtPrintSupport", "xlsxwriter", "fastexcel", "pyodbc", "sqlite3"]
-for pkg in ("polars", "fastexcel", "tzdata"):
+hidden += ["pg8000.dbapi", "pymysql.cursors", "pytds"]       # built-in database connectors (no drivers)
+for pkg in ("polars", "fastexcel", "tzdata", "pg8000", "pymysql", "pytds", "scramp", "asn1crypto"):
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hidden += h
 

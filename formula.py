@@ -296,19 +296,32 @@ class _LazySheet:
     """Another sheet, read column by column: only the columns a formula uses are loaded
     (a 5 GB sheet with 200 columns is never pulled into memory as a whole)."""
 
-    def __init__(self, doc, lf, collect, cache=None):
+    def __init__(self, doc, lf, collect, cache=None, part=None):
         self._doc, self._lf, self._collect, self._cache = doc, lf, collect, cache if cache is not None else {}
+        self._part = part                       # (offset, length) of a slice, None for the whole sheet
+        import lookupindex
+        self._key = lookupindex.doc_key(doc)    # the data this was made from (for the lookup indexes)
+
+    def index_key(self, *what):
+        """Key of a lookup index on this sheet's current data (None when it cannot be told apart)."""
+        if self._key is None:
+            return None, ()
+        return (self._key[0], self._part) + what, self._key[1]
 
     def get_column(self, name):
         if name not in self._cache:
-            self._cache[name] = self._collect(self._doc, self._lf.select(pl.col(name))).get_column(name)
+            import lookupindex
+            key, objs = self.index_key("col", name)
+            self._cache[name] = lookupindex.cached(
+                key, objs, lambda: self._collect(self._doc, self._lf.select(pl.col(name))).get_column(name))
         return self._cache[name]
 
     def select(self, *exprs):
         return self._collect(self._doc, self._lf.select(*exprs))
 
     def slice(self, offset, length=None):
-        return _LazySheet(self._doc, self._lf.slice(offset, length), self._collect)
+        base = self._part[0] if self._part else 0
+        return _LazySheet(self._doc, self._lf.slice(offset, length), self._collect, part=(base + offset, length))
 
     def __getattr__(self, name):                    # anything else: load the whole sheet once
         if name.startswith("__"):
@@ -331,6 +344,7 @@ class Compiler:
         self.anchor_row = anchor_row     # row (0-based) the formula text was written for: B5 is then "same row"
         self.needs_order = False         # uses other rows (B4 from row 5, running totals): order matters
         self.array_out = False           # the formula returns a list (UNIQUE / SORT / FILTER): it spills
+        self.few_rows = False            # the caller evaluates only a few rows (single cells): lookups binary-search
 
     def _scalar(self, e):
         if self.scalar_eval is None:
@@ -1028,8 +1042,13 @@ class Compiler:
     def _is_textish(self, arr):
         try:
             return pl.select(arr.head(1)).to_series().dtype == pl.String
-        except Exception:  # noqa: BLE001
-            return False
+        except Exception:  # noqa: BLE001       # a list made from a column: ask the table for its type
+            if self.frame is None:
+                return False
+            try:
+                return self._fsel(arr.head(1).alias("__t")).schema["__t"] == pl.String
+            except Exception:  # noqa: BLE001
+                return False
 
     def f_UNIQUE(self, a):
         """UNIQUE(range, [by_col], [exactly_once]): distinct values in order of appearance (blanks left out)."""
@@ -1150,12 +1169,263 @@ class Compiler:
             if self.frame is None:
                 raise FormulaError(f"{fname}() is not available here")
             self.deps.add(col)
-            fr = self.frame.collect() if isinstance(self.frame, pl.LazyFrame) else self.frame
-            ser = fr.get_column(col)
+            key, objs = self._frame_index_key(self.frame, "col", col)
+            import lookupindex
+            ser = lookupindex.cached(key, objs, lambda: self._fsel(pl.col(col)).get_column(col))
             if node[0] == "range" and node[3]:
                 ser = ser.slice(node[3] - 1, (node[4] - node[3] + 1) if node[4] else None)
             return ser
         raise FormulaError(f"{fname}() needs a column like [Name] or A:A")
+
+    # ===================================================================== 2D lists (several columns)
+    MAX_SPILL_COLS = 1000
+
+    def _eval_series(self, node, fname):
+        """Any list-like argument as an eager Series (a column, a nested list, or a per-row expression)."""
+        if node[0] in ("sheet", "range", "bracket", "name") or (node[0] == "func" and
+                                                                 _ALIASES.get(node[1], node[1]) in SPILL_FUNCS):
+            return self._series_of(node, fname)
+        e = self.c(node)
+        if self.frame is None:
+            return pl.select(e).to_series()
+        return self._fsel(e.alias("__v")).get_column("__v")
+
+    def _fsel(self, *exprs):
+        """Evaluate expressions on this sheet's data (memory table, lazy plan or the large-file proxy)."""
+        fr = self.frame
+        if isinstance(fr, pl.LazyFrame):
+            return fr.select(*exprs).collect()
+        return fr.select(*exprs)
+
+    @staticmethod
+    def _frame_of(cols):
+        cols = list(cols)
+        n = max((c.len() for c in cols), default=0)
+        out = []
+        for i, c in enumerate(cols):
+            c = c.rename(f"c{i}")
+            if c.len() < n:
+                c = c.extend_constant(None, n - c.len()) if c.dtype != pl.Null else pl.Series(f"c{i}", [None] * n)
+            out.append(c)
+        return pl.DataFrame(out) if out else pl.DataFrame()
+
+    def _grid(self, node, fname="list"):
+        """A rectangular list (eager DataFrame, columns c0, c1 ...) for the 2D list functions."""
+        self.has_agg = True
+        if node[0] == "func":
+            name = _ALIASES.get(node[1], node[1])
+            fn = getattr(self, "g_" + name, None)
+            if fn is not None:
+                df = fn(node[2])
+                return df.rename({c: f"c{i}" for i, c in enumerate(df.columns)})
+        if node[0] in ("range", "sheet"):
+            return self._frame_of(self._series_of(c, fname) for c in self._col_nodes(node))
+        return self._frame_of([self._eval_series(node, fname)])
+
+    def _row_keys(self, df):
+        """Text compares without regard to case (like Excel)."""
+        return [pl.col(c).cast(pl.String).str.to_lowercase() if df.schema[c] == pl.String else pl.col(c)
+                for c in df.columns]
+
+    def _nonblank_rows(self, df):
+        if not df.width:
+            return df
+        return df.filter(~pl.all_horizontal([pl.col(c).is_null() for c in df.columns]))
+
+    def g_UNIQUE(self, a):
+        self._n(a, 1, 3, "UNIQUE")
+        df = self._nonblank_rows(self._grid(a[0], "UNIQUE"))
+        by_col = len(a) > 1 and a[1][0] in ("bool", "num") and bool(a[1][1])
+        once = len(a) > 2 and a[2][0] in ("bool", "num") and bool(a[2][1])
+        if by_col:
+            df = self._transpose(df)
+        k = df.with_columns([e.alias(f"__k{i}") for i, e in enumerate(self._row_keys(df))])
+        keys = [f"__k{i}" for i in range(df.width)]
+        if once:
+            k = k.filter(pl.len().over(keys) == 1)
+        else:
+            k = k.unique(subset=keys, keep="first", maintain_order=True)
+        out = k.select(df.columns)
+        return self._transpose(out) if by_col else out
+
+    def g_SORT(self, a):
+        self._n(a, 1, 4, "SORT")
+        df = self._nonblank_rows(self._grid(a[0], "SORT"))
+        idx = int(self._lit(a[1], "SORT")) if len(a) > 1 and a[1][0] != "missing" else 1
+        desc = len(a) > 2 and a[2][0] != "missing" and float(self._lit(a[2], "SORT")) < 0
+        by_col = len(a) > 3 and a[3][0] in ("bool", "num") and bool(a[3][1])
+        if by_col:
+            df = self._transpose(df)
+        if not 1 <= idx <= max(df.width, 1):
+            raise FormulaError("SORT(): the sort column is outside the list")
+        if df.width:
+            key = self._row_keys(df)[idx - 1]
+            df = df.with_columns(key.alias("__k")).sort("__k", descending=desc, nulls_last=True,
+                                                       maintain_order=True).drop("__k")
+        return self._transpose(df) if by_col else df
+
+    def g_SORTBY(self, a):
+        if len(a) < 2:
+            raise FormulaError("SORTBY(array, by_array, [sort_order], …)")
+        df = self._grid(a[0], "SORTBY")
+        by, desc, i = [], [], 1
+        while i < len(a):
+            by.append(self._key_series(self._eval_series(a[i], "SORTBY"))[0])
+            order = a[i + 1] if i + 1 < len(a) else None
+            desc.append(bool(order is not None and order[0] in ("num", "neg") and self._lit(order, "SORTBY") < 0))
+            i += 2
+        if any(b.len() != df.height for b in by):
+            raise FormulaError("SORTBY(): the lists must have the same number of rows")
+        tmp = df.with_columns([b.alias(f"__b{j}") for j, b in enumerate(by)])
+        return tmp.sort([f"__b{j}" for j in range(len(by))], descending=desc, maintain_order=True).select(df.columns)
+
+    def g_FILTER(self, a):
+        self._n(a, 2, 3, "FILTER")
+        df = self._grid(a[0], "FILTER")
+        cond = self._eval_series(a[1], "FILTER")
+        if cond.len() != df.height:
+            n = min(cond.len(), df.height)
+            df, cond = df.head(n), cond.head(n)
+        out = df.filter(cond.cast(pl.Boolean, strict=False).fill_null(False))
+        if out.height == 0 and len(a) == 3 and a[2][0] != "missing":
+            v = self._lit(a[2], "FILTER", (int, float, str, bool))
+            return pl.DataFrame({c: [v if i == 0 else None] for i, c in enumerate(df.columns)},
+                                schema={c: (pl.String if isinstance(v, str) and i == 0 else
+                                            (pl.Float64 if i == 0 else df.schema[c])) for i, c in enumerate(df.columns)})
+        return out
+
+    def g_TAKE(self, a):
+        self._n(a, 2, 3, "TAKE")
+        df = self._grid(a[0], "TAKE")
+        if a[1][0] != "missing":
+            n = int(self._lit(a[1], "TAKE"))
+            df = df.head(n) if n >= 0 else df.tail(-n)
+        if len(a) > 2 and a[2][0] != "missing":
+            k = int(self._lit(a[2], "TAKE"))
+            df = df.select(df.columns[:k] if k >= 0 else df.columns[k:])
+        return df
+
+    def g_DROP(self, a):
+        self._n(a, 2, 3, "DROP")
+        df = self._grid(a[0], "DROP")
+        if a[1][0] != "missing":
+            n = int(self._lit(a[1], "DROP"))
+            df = df.slice(n) if n >= 0 else df.head(max(df.height + n, 0))
+        if len(a) > 2 and a[2][0] != "missing":
+            k = int(self._lit(a[2], "DROP"))
+            df = df.select(df.columns[k:] if k >= 0 else df.columns[:k])
+        return df
+
+    def g_CHOOSECOLS(self, a):
+        if len(a) < 2:
+            raise FormulaError("CHOOSECOLS(array, col_num1, [col_num2], …)")
+        df = self._grid(a[0], "CHOOSECOLS")
+        out = []
+        for i, n in enumerate(a[1:]):
+            k = int(self._lit(n, "CHOOSECOLS"))
+            j = k - 1 if k > 0 else df.width + k
+            if k == 0 or not 0 <= j < df.width:
+                raise FormulaError(f"CHOOSECOLS(): column {k} is outside the list ({df.width} columns)")
+            out.append(df.to_series(j).rename(f"c{i}"))
+        return pl.DataFrame(out)
+
+    def g_CHOOSEROWS(self, a):
+        if len(a) < 2:
+            raise FormulaError("CHOOSEROWS(array, row_num1, [row_num2], …)")
+        df = self._grid(a[0], "CHOOSEROWS")
+        idx = []
+        for n in a[1:]:
+            k = int(self._lit(n, "CHOOSEROWS"))
+            j = k - 1 if k > 0 else df.height + k
+            if k == 0 or not 0 <= j < df.height:
+                raise FormulaError(f"CHOOSEROWS(): row {k} is outside the list ({df.height:,} rows)")
+            idx.append(j)
+        return df[idx]
+
+    def _transpose(self, df):
+        if df.height > self.MAX_SPILL_COLS:
+            raise FormulaError(f"TRANSPOSE(): {df.height:,} rows would become {df.height:,} columns – the limit "
+                               f"is {self.MAX_SPILL_COLS:,}. Use TAKE or FILTER to make the list shorter first.")
+        if not df.width or not df.height:
+            return pl.DataFrame()
+        if len(set(df.dtypes)) > 1:
+            df = df.with_columns([pl.col(c).cast(pl.String) for c in df.columns])
+        return df.transpose()
+
+    def g_TRANSPOSE(self, a):
+        self._n(a, 1, 1, "TRANSPOSE")
+        return self._transpose(self._grid(a[0], "TRANSPOSE"))
+
+    def g_HSTACK(self, a):
+        if not a:
+            raise FormulaError("HSTACK(array1, [array2], …)")
+        cols = []
+        for n in a:
+            g = self._grid(n, "HSTACK")
+            cols += [g.to_series(i) for i in range(g.width)]
+        return self._frame_of(cols)
+
+    def g_VSTACK(self, a):
+        if not a:
+            raise FormulaError("VSTACK(array1, [array2], …)")
+        parts = [self._grid(n, "VSTACK") for n in a]
+        w = max(p.width for p in parts)
+        fixed = []
+        for p in parts:
+            p = p.rename({c: f"c{i}" for i, c in enumerate(p.columns)})
+            for i in range(p.width, w):
+                p = p.with_columns(pl.lit(None).alias(f"c{i}"))
+            fixed.append(p)
+        try:
+            return pl.concat(fixed, how="vertical_relaxed")
+        except Exception:  # noqa: BLE001        # mixed text and numbers in one column: show all as text
+            return pl.concat([p.with_columns([pl.col(c).cast(pl.String) for c in p.columns]) for p in fixed],
+                             how="vertical")
+
+    def g_SEQUENCE(self, a):
+        self._n(a, 1, 4, "SEQUENCE")
+        n = int(self._lit(a[0], "SEQUENCE"))
+        k = int(self._lit(a[1], "SEQUENCE")) if len(a) > 1 and a[1][0] != "missing" else 1
+        start = self._lit(a[2], "SEQUENCE") if len(a) > 2 and a[2][0] != "missing" else 1
+        step = self._lit(a[3], "SEQUENCE") if len(a) > 3 and a[3][0] != "missing" else 1
+        if n < 0 or k < 1 or n * k > 100_000_000 or k > self.MAX_SPILL_COLS:
+            raise FormulaError("SEQUENCE(): too many values")
+        return pl.DataFrame([pl.Series(f"c{j}", [start + (i * k + j) * step for i in range(n)]) for j in range(k)])
+
+    def g_TOCOL(self, a):
+        self._n(a, 1, 3, "TOCOL")
+        g = self._grid(a[0], "TOCOL")
+        parts = [g.to_series(i) for i in range(g.width)]
+        if len({p.dtype for p in parts}) > 1:
+            parts = [p.cast(pl.String) for p in parts]
+        s = pl.concat([p.rename("c0") for p in parts]) if parts else pl.Series("c0", [])
+        if len(a) > 1 and a[1][0] == "num" and a[1][1] in (1, 3):
+            s = s.drop_nulls()
+        return pl.DataFrame([s])
+
+    def f_TRANSPOSE(self, a):
+        return self._mark(pl.lit(self.g_TRANSPOSE(a).to_series(0)))
+
+    def f_CHOOSECOLS(self, a):
+        return self._mark(pl.lit(self.g_CHOOSECOLS(a).to_series(0)))
+
+    def f_CHOOSEROWS(self, a):
+        return self._mark(pl.lit(self.g_CHOOSEROWS(a).to_series(0)))
+
+    def f_HSTACK(self, a):
+        return self._mark(pl.lit(self.g_HSTACK(a).to_series(0)))
+
+    def f_VSTACK(self, a):
+        return self._mark(pl.lit(self.g_VSTACK(a).to_series(0)))
+
+    def f_SPILLCOL(self, a):
+        """Internal: column k of a list that is several columns wide (written by Gigarow in the cells to the right)."""
+        self._n(a, 2, 2, "SPILLCOL")
+        k = int(self._lit(a[0], "SPILLCOL"))
+        g = self._grid(a[1])
+        if 1 <= k <= g.width:
+            return self._mark(pl.lit(g.to_series(k - 1)))
+        return self._mark(pl.lit(pl.Series([], dtype=pl.String)))
 
     def _kth(self, a, fname, desc):
         self._n(a, 2, 2, fname)
@@ -1496,13 +1766,49 @@ class Compiler:
             raise FormulaError("Lookup not available here")
         if frame is self.frame:
             self.deps.update({key_col, ret_col})
-        table = frame.select(_lookup_key(pl.col(key_col)).alias("k"), pl.col(ret_col).alias("v")) \
-            .drop_nulls("k").unique(subset="k", keep="first", maintain_order=True)
+        import lookupindex
+
+        def build():
+            return frame.select(_lookup_key(pl.col(key_col)).alias("k"), pl.col(ret_col).alias("v")) \
+                .drop_nulls("k").unique(subset="k", keep="first", maintain_order=True)
+        key, objs = self._frame_index_key(frame, "map", key_col, ret_col)
+        table = lookupindex.cached(key, objs, build)
         val = _lookup_key(self.c(value_node))
+        if self.few_rows and table.height > 1000:
+            # a few cells: binary search in the sorted index (no hash table of the whole column per evaluation)
+            srt = lookupindex.cached(None if key is None else key + ("sorted",), objs, lambda: table.sort("k"))
+            n = srt.height
+            ks, vs = pl.lit(srt["k"]), pl.lit(srt["v"])
+            pos = ks.search_sorted(val).cast(pl.Int64).clip(0, n - 1)
+            found = val.is_not_null() & (ks.gather(pos) == val)
+            res = pl.when(found).then(vs.gather(pos))
+            if default_node is not None:
+                res = pl.when(found).then(vs.gather(pos)).otherwise(self.c(default_node))
+            return res
         res = val.replace_strict(table["k"], table["v"], default=None, return_dtype=table["v"].dtype)
         if default_node is not None:   # only for keys that are really missing, not for empty results
             res = pl.when(val.is_in(table["k"].implode())).then(res).otherwise(self.c(default_node))
         return res
+
+    @staticmethod
+    def _frame_index_key(frame, *what):
+        """Lookup-index key for a table: another sheet, the large-file data, or this sheet's memory table."""
+        import lookupindex
+        if isinstance(frame, _LazySheet):
+            return frame.index_key(*what)
+        doc = getattr(frame, "doc", None)
+        if doc is not None and getattr(frame, "base", None) is None:        # the large-file proxy of this sheet
+            k = lookupindex.doc_key(doc)
+            return ((k[0],) + what, k[1]) if k else (None, ())
+        if isinstance(frame, pl.DataFrame):
+            return ("df", id(frame), frame.height) + what, (frame,)
+        return None, ()
+
+    @staticmethod
+    def _series_index(ser, what, build):
+        """A lookup table built from a Series, kept while that same Series object is in use."""
+        import lookupindex
+        return lookupindex.cached(("ser", id(ser), ser.len()) + what, (ser,), build)
 
     # ===================================================================== lookups like Excel
     def _key_series(self, ser):
@@ -1517,8 +1823,9 @@ class Compiler:
         return e.cast(pl.String).str.strip_chars().str.to_lowercase()
 
     def _exact_pos(self, vnode, ser, last=False):
-        tbl = pl.DataFrame({"k": ser}).select(_lookup_key(pl.col("k")).alias("k")) \
-            .with_row_index("p").drop_nulls("k").unique(subset="k", keep="last" if last else "first")
+        tbl = self._series_index(ser, ("exact", last), lambda: pl.DataFrame({"k": ser}).select(
+            _lookup_key(pl.col("k")).alias("k")).with_row_index("p").drop_nulls("k")
+            .unique(subset="k", keep="last" if last else "first"))
         self.has_agg = True
         return _lookup_key(self.c(vnode)).replace_strict(tbl["k"], (tbl["p"] + 1).cast(pl.Int64), default=None,
                                                          return_dtype=pl.Int64)
@@ -1526,8 +1833,9 @@ class Compiler:
     def _approx_pos(self, vnode, ser, larger=False):
         """Position of the largest value <= v (or the smallest >= v when larger), like Excel's approximate match."""
         keys, numeric = self._key_series(ser)
-        df = pl.DataFrame({"k": keys}).with_row_index("p").drop_nulls("k") \
-            .unique(subset="k", keep="first", maintain_order=True).sort("k", maintain_order=True)
+        df = self._series_index(ser, ("approx",), lambda: pl.DataFrame({"k": keys}).with_row_index("p")
+                                .drop_nulls("k").unique(subset="k", keep="first", maintain_order=True)
+                                .sort("k", maintain_order=True))
         n = df.height
         self.has_agg = True
         if n == 0:
@@ -2091,10 +2399,54 @@ class Compiler:
 
 
 
-SPILL_FUNCS = ("UNIQUE", "SORT", "FILTER", "SEQUENCE", "SORTBY", "TAKE", "DROP", "TOCOL")
+SPILL_FUNCS = ("UNIQUE", "SORT", "FILTER", "SEQUENCE", "SORTBY", "TAKE", "DROP", "TOCOL", "TRANSPOSE", "CHOOSECOLS",
+               "CHOOSEROWS", "HSTACK", "VSTACK", "SPILLCOL")
+GRID_ONLY = ("TRANSPOSE", "CHOOSECOLS", "CHOOSEROWS", "HSTACK", "VSTACK")
 SHEET_NAMES = None       # set by the window: () -> list of open sheet names (for the error message)
 SHEET_LOOKUP = None      # set by the window: sheet name -> open document (for 'Sheet'!A:A in lookups)
-_SPILL_RE = re.compile(r"^\s*=?\s*[+]?\s*(UNIQUE|SORT|FILTER|SEQUENCE|SORTBY|TAKE|DROP|TOCOL)\s*\(", re.I)
+_SPILL_RE = re.compile(r"^\s*=?\s*[+]?\s*(UNIQUE|SORT|FILTER|SEQUENCE|SORTBY|TAKE|DROP|TOCOL|TRANSPOSE|CHOOSECOLS|"
+                       r"CHOOSEROWS|HSTACK|VSTACK|SPILLCOL)\s*\(", re.I)
+_PART_RE = re.compile(r"^\s*=\s*SPILLCOL\(\s*(\d+)\s*,(.*)\)\s*$", re.I | re.S)
+
+
+def spill_part(text, k):
+    """The formula Gigarow keeps in column k (2, 3 …) of a list that is several columns wide."""
+    body = text.strip()
+    body = body[1:] if body.startswith("=") else body
+    return f"=SPILLCOL({k},{body})"
+
+
+def spill_owner(text):
+    """(k, formula) for a SPILLCOL part, else None."""
+    m = _PART_RE.match(text or "") if isinstance(text, str) else None
+    return (int(m.group(1)), "=" + m.group(2).strip()) if m else None
+
+
+def shown_formula(text):
+    """What the formula bar shows: the parts of a wide list show the formula that made the list."""
+    o = spill_owner(text)
+    return o[1] if o else text
+
+
+def _is_2d(node):
+    """True when a list formula can produce several columns (it is then computed as a table)."""
+    if node[0] == "sheet":
+        return _is_2d(node[2])
+    if node[0] == "range":
+        return node[1] != node[2]
+    if node[0] != "func":
+        return False
+    name = _ALIASES.get(node[1], node[1])
+    args = node[2]
+    if name in GRID_ONLY or name == "SPILLCOL":
+        return True
+    if name == "SEQUENCE":
+        return len(args) > 1 and args[1][0] == "num" and args[1][1] != 1
+    if name in ("TAKE", "DROP") and len(args) > 2 and args[2][0] != "missing":
+        return True
+    if name in ("UNIQUE", "SORT", "FILTER", "SORTBY", "TAKE", "DROP") and args:
+        return _is_2d(args[0])
+    return False
 
 
 def is_spill_formula(text) -> bool:
@@ -2103,7 +2455,7 @@ def is_spill_formula(text) -> bool:
 
 
 def compile_formula_ex(text, columns, schema, rid_col, cell_lookup=None, frame=None, scalar_eval=None,
-                       anchor_row=None):
+                       anchor_row=None, few_rows=False):
     """Return (polars expression, compiler) - compiler.deps / compiler.has_agg describe the formula."""
     t = (text or "").strip()
     if t.startswith("="):
@@ -2112,8 +2464,21 @@ def compile_formula_ex(text, columns, schema, rid_col, cell_lookup=None, frame=N
         raise FormulaError("Empty formula")
     tree = _Parser(tokenize(t)).parse()
     comp = Compiler(columns, schema, rid_col, cell_lookup, frame, scalar_eval, anchor_row)
+    comp.few_rows = few_rows
     comp.array_out = tree[0] == "func" and _ALIASES.get(tree[1], tree[1]) in SPILL_FUNCS
-    expr = comp.c(tree)
+    comp.width = 1
+    if comp.array_out and _is_2d(tree):
+        part, inner = 1, tree
+        if _ALIASES.get(tree[1], tree[1]) == "SPILLCOL":
+            comp._n(tree[2], 2, 2, "SPILLCOL")
+            part, inner = int(comp._lit(tree[2][0], "SPILLCOL")), tree[2][1]
+        g = comp._grid(inner)
+        if g.width > Compiler.MAX_SPILL_COLS:
+            raise FormulaError(f"The list is {g.width:,} columns wide – the limit is {Compiler.MAX_SPILL_COLS:,}.")
+        comp.width = g.width
+        expr = pl.lit(g.to_series(part - 1) if 1 <= part <= g.width else pl.Series([], dtype=pl.String))
+    else:
+        expr = comp.c(tree)
     comp.raw_list = expr if comp.array_out else None      # the list before it is padded to the table height
     if comp.array_out:
         expr = comp.spill(expr)
@@ -2158,7 +2523,8 @@ Lookup
   Other open sheets:  XLOOKUP([SKU], Prices![SKU], Prices![Price])   VLOOKUP([SKU], 'Price list'!A:C, 3)
   XLOOKUP / XMATCH / MATCH support match modes (exact, next smaller, next larger); LOOKUP, HLOOKUP, INDEX(range, row, col)
   Every function accepts other sheets:  =SUM(Sales!C:C)  =Sales!B2  =UNIQUE(Sales!A:A)  =SORT(Sales![City])  =INDEX(Sales!A1:C9, 2, 3)
-  Lists (spill):  UNIQUE SORT SORTBY FILTER SEQUENCE TAKE DROP TOCOL – text compares without regard to case like Excel
+  Lists (spill):  UNIQUE SORT SORTBY FILTER SEQUENCE TAKE DROP TOCOL TRANSPOSE CHOOSECOLS CHOOSEROWS HSTACK VSTACK
+                  – several columns too, e.g. UNIQUE(A:B); text compares without regard to case like Excel
   Keys match like Excel: capitals, spaces at the ends and 1 / 1.0 make no difference.
   ROW()   CHOOSE   SWITCH   RANK([Sales], [Sales])   SEQUENCE(10)   TEXTBEFORE([Email], "@")   TEXTAFTER
 Lists that fill the cells below (dynamic arrays)

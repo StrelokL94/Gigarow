@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import codecs
 import cellstyle
+import lookupindex
 import io
 import csv
 import datetime as _dt
@@ -22,7 +23,7 @@ from dataclasses import dataclass
 
 import polars as pl
 
-from formula import FormulaError, compile_formula, is_spill_formula
+from formula import FormulaError, compile_formula, is_spill_formula, shown_formula, spill_owner, spill_part
 from recipes import recorded
 from cellrefs import has_relative_rows, remap_columns, shared_key, shift_formula
 
@@ -457,6 +458,7 @@ class Document:
         self.recipe: list = []          # recorded structural steps (see recipes.py)
         self.recipe_redo: list = []
         self.version = 0
+        self.data_stamp = lookupindex.new_stamp()   # changes whenever the data changes (lookup indexes)
 
     # ---- construction
     @classmethod
@@ -622,6 +624,7 @@ class Document:
 
     def _bump(self):
         self.version = getattr(self, "version", 0) + 1
+        self.data_stamp = lookupindex.new_stamp()
         self.recipe_redo = []
 
     def _mutate(self, fn):
@@ -643,6 +646,7 @@ class Document:
         self._restore(self.undo_stack.pop())
         self.dirty = True
         self.version -= 1
+        self.data_stamp = lookupindex.new_stamp()
         gone = [r for r in self.recipe if r["v"] > self.version]
         self.recipe = [r for r in self.recipe if r["v"] <= self.version]
         self.recipe_redo = gone + self.recipe_redo
@@ -655,6 +659,7 @@ class Document:
         self._restore(self.redo_stack.pop())
         self.dirty = True
         self.version += 1
+        self.data_stamp = lookupindex.new_stamp()
         back = [r for r in self.recipe_redo if r["v"] == self.version]
         self.recipe_redo = [r for r in self.recipe_redo if r["v"] != self.version]
         self.recipe += back
@@ -665,10 +670,10 @@ class Document:
         return compile_formula(text, self.columns, self.schema, RID,
                                cell_lookup=self._cell_lookup, frame=self.base, anchor_row=anchor)
 
-    def _compile_info(self, text, anchor=None):
+    def _compile_info(self, text, anchor=None, few_rows=False):
         from formula import compile_formula_ex
         return compile_formula_ex(text, self.columns, self.schema, RID, cell_lookup=self._cell_lookup,
-                                  frame=self.base, anchor_row=anchor)
+                                  frame=self.base, anchor_row=anchor, few_rows=few_rows)
 
     def _cell_lookup(self, col, row):
         rid = row - 1
@@ -751,6 +756,10 @@ class Document:
 
     def formula_at(self, rid, col):
         """The formula of a cell as Excel would show it in the formula bar (references for that row)."""
+        t = self._raw_formula_at(rid, col)
+        return shown_formula(t) if t is not None else None
+
+    def _raw_formula_at(self, rid, col):
         for r in reversed(self.regions):
             if r["col"] == col:
                 ids = r["rids"]
@@ -776,12 +785,14 @@ class Document:
             self.formula_anchor.pop(col, None)
         drop = rids.cast(pl.UInt32).unique().sort()
         keep = []
+        gone = []
         for r in list(self.regions):
             i = int(drop.search_sorted(r["anchor"])) if r["col"] == col else drop.len()
             if i < drop.len() and int(drop[i]) == r["anchor"] and is_spill_formula(r["text"]):
                 # the formula cell of a spilled list is replaced: its list disappears, like in Excel
                 rest = r["rids"].filter(~r["rids"].is_in(drop.implode()))
                 self.regions.remove(r)
+                gone.append(r)
                 if rest.len():
                     self._scatter_values(col, rest, pl.Series([None], dtype=self.schema[col]))
         for r in self.regions:
@@ -794,6 +805,44 @@ class Document:
             else:
                 keep.append(r)
         self.regions = keep
+        for r in gone:                       # a list several columns wide: its other columns go too
+            self._release_wide(col, r["text"], r["anchor"])
+
+    def _release_wide(self, col, text, anchor):
+        if spill_owner(text) or col not in self.columns:
+            return
+        i, cols = self._col_index(col), self.columns
+        one = pl.Series([anchor], dtype=pl.UInt32)
+        for k in range(2, min(len(cols) - i, 1000) + 1):
+            c = cols[i + k - 1]
+            if self._raw_formula_at(anchor, c) != spill_part(text, k):
+                continue                     # (a part that was typed over is gone already; later parts are not)
+            self._release(c, one)
+            self._scatter_values(c, one, pl.Series([None], dtype=self.schema[c]))
+
+    def _spill_wide(self, col, text, anchor, comp):
+        """A list several columns wide (UNIQUE(A:B), TRANSPOSE, CHOOSECOLS …): the columns to the right
+        get the other columns of the list, like Excel."""
+        w = getattr(comp, "width", 1) or 1
+        if w <= 1 or spill_owner(text):
+            return
+        i, cols = self._col_index(col), self.columns
+        if i + w > len(cols):
+            raise FormulaError(f"#SPILL! The list is {w} columns wide but there are only {len(cols) - i} columns "
+                               f"from {col} to the right. Add empty columns or move the formula to the left.")
+        one = pl.Series([anchor], dtype=pl.UInt32)
+        for k in range(2, w + 1):
+            c = cols[i + k - 1]
+            raw = self._raw_formula_at(anchor, c)
+            if raw == spill_part(text, k):
+                continue
+            v = self._spill_values(c, one)
+            busy = raw is not None or (v.len() and v[0] is not None and str(v[0]) != "")
+            if busy:
+                raise FormulaError(f"#SPILL! The list is {w} columns wide: clear column {c} from row {anchor + 1} "
+                                   f"down, or put the formula where there is room.")
+        for k in range(2, w + 1):
+            self._put_formula(cols[i + k - 1], spill_part(text, k), anchor, one)
 
     def _scatter_values(self, col, rids, vals):
         s = self.base.get_column(col)
@@ -821,17 +870,21 @@ class Document:
         self.base = self.base.with_columns(s.alias(col))
 
     def _eval_region(self, col, text, anchor, rids):
-        expr, comp = self._compile_info(text, anchor)
+        few = rids.len() <= 5000
+        can_filter = few and self.base.height > 50000 and rids.is_sorted() and rids.n_unique() == rids.len()
+        expr, comp = self._compile_info(text, anchor, few_rows=few and (can_filter or self.base.height <= 50000))
         if col in comp.deps and comp.needs_order and rids.len() > 1:
             raise FormulaError(f"A filled formula in column {col} refers to other rows of the same column "
                                f"(like =D1+1 in D2). Use Fill Series or ROW() for numbering instead.")
-        if rids.len() <= 5000 and self.base.height > 50000 and rids.is_sorted() and rids.n_unique() == rids.len():
+        if can_filter:
             # a few cells of a big table: let the optimizer compute only those rows where that is safe
             # (row-wise formulas such as lookups); formulas that need the whole column still see all of it
-            one = self.base.lazy().with_columns(expr.alias("__v")).filter(pl.col(RID).is_in(rids.cast(pl.UInt32))) \
+            one = self.base.lazy().with_columns(expr.alias("__v")).filter(pl.col(RID).is_in(rids.cast(pl.UInt32).implode())) \
                 .select("__v").collect().get_column("__v")
             if one.len() == rids.len():
                 return one, comp
+            if comp.few_rows:                           # the whole column after all: the hash lookup is faster
+                expr, comp = self._compile_info(text, anchor)
         full = self.base.select(expr.alias("__v")).get_column("__v")
         vals = full if full.len() == 1 else full.gather(rids)
         return vals, comp
@@ -887,6 +940,8 @@ class Document:
         vals, comp = self._eval_region(col, text, anchor, rids)
         self._register_formula(col, text, anchor, rids, comp)
         self._scatter_values(col, rids, vals)
+        if rids.len() and is_spill_formula(text):
+            self._spill_wide(col, text, int(rids[0]), comp)
 
     def _register_formula(self, col, text, anchor, rids, comp):
         """Bookkeeping only: which cells hold which formula (shared by memory and disk documents)."""
@@ -1259,11 +1314,32 @@ class Document:
 
         def fn():
             new = cast_expr(col, kind, self.schema[col])
+            self._keep_errors(self.base.lazy(), col, new, kind)
             before_nulls = self.base.get_column(col).null_count()
             self.base = self.base.with_columns(new.alias(col))
             self.recalc()
             return self.base.get_column(col).null_count() - before_nulls
         return self._mutate(fn)
+
+    MAX_ERROR_ROWS = 100_000
+
+    def _keep_errors(self, lf, col, new_expr, kind):
+        """Values a type change cannot convert become empty, like Power Query's errors: the rows are kept aside
+        (up to 100,000 of them, with the value that failed) so they can be looked at – Data ▸ Conversion errors."""
+        old = pl.col(col)
+        filled = old.is_not_null() & (old.cast(pl.String).str.strip_chars() != "")
+        bad = lf.filter(filled & new_expr.is_null())
+        try:
+            n = int(bad.select(pl.len()).collect().item())
+        except Exception:  # noqa: BLE001
+            return
+        if not n:
+            return
+        rows = bad.head(self.MAX_ERROR_ROWS).collect().drop(RID, strict=False)
+        rows = rows.select([pl.lit(f"Cannot convert to {kind}").alias("Error")] + rows.columns)
+        errs = self.__dict__.setdefault("error_rows", [])
+        errs.append({"step": f"Change type of {col} to {kind}", "col": col, "count": n, "rows": rows})
+        del errs[:-20]
 
     # ---- find / replace
     @staticmethod
@@ -1639,6 +1715,21 @@ class Document:
             self._rebuild_view()
             return self.base.height
         return self._mutate(fn)
+
+    @recorded
+    def join_sheet(self, sheet, left_key, right_key, how):
+        """Merge with another OPEN sheet (its rows as shown), like Merge Queries in Power Query."""
+        import query
+        from largefile import _new_path, _remove
+        tmp = _new_path("merge", ".parquet")
+        query._sheet_frame(sheet).sink_parquet(tmp)
+        if getattr(self, "large", False):           # read lazily (maybe later, in one pass): kept until closed
+            self.__dict__.setdefault("_keep_files", set()).add(tmp)
+            return self.join(tmp, left_key, right_key, how)
+        try:
+            return self.join(tmp, left_key, right_key, how)
+        finally:
+            _remove(tmp)
 
     # ---- saving
     def _export_source(self, view_only):

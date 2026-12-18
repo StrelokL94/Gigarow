@@ -295,3 +295,30 @@ def sample(doc, n=100_000, seed=1) -> pl.DataFrame:
     limit = int(p * 2 ** 64) - 1
     out = _collect(doc, lf.filter(pl.col(RID).hash(seed=seed) <= limit).drop(RID).head(n))
     return out
+
+
+def column_quality(doc, n=10_000):
+    """Like Power Query's column quality: per column the share of valid, empty and "error" values among the first
+    n rows shown. An error is a value that does not fit the column: text in a column whose other values are numbers
+    or dates."""
+    from bigtools import lazy_source
+    df = lazy_source(doc, view_only=True).head(n).collect()
+    out = {}
+    h = df.height
+    if not h:
+        return out
+    for c in df.columns:
+        s = df.get_column(c)
+        if s.dtype == pl.String:
+            t = s.str.strip_chars()
+            empty = int((s.is_null() | (t == "")).sum())
+            filled = h - empty
+            num = t.str.replace_all(r"[\s,]", "").cast(pl.Float64, strict=False).is_not_null()
+            date = t.str.to_date(strict=False).is_not_null() | t.str.to_date("%d/%m/%Y", strict=False).is_not_null()
+            fits = int((num | date).sum())
+            bad = filled - fits if filled and fits >= 0.8 * filled else 0
+        else:
+            empty = int(s.is_null().sum())
+            bad = int(s.is_infinite().sum()) if s.dtype.is_float() else 0
+        out[c] = ((h - empty - bad) / h, empty / h, bad / h)
+    return out

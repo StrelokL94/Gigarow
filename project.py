@@ -38,7 +38,10 @@ def sheet_state(sheet) -> dict:
             "summary": dict(getattr(g, "summary", {}) or {}),
             "styles": __import__("cellstyle").to_state(sheet.doc),
             "validations": dict(getattr(sheet.doc, "validations", None) or {}),
-            "table": getattr(sheet.doc, "table", None)}
+            "table": getattr(sheet.doc, "table", None),
+            "auto_refresh": getattr(sheet.doc, "auto_refresh", None),
+            "query_title": getattr(sheet.doc, "query_title", None),
+            "params": dict(__import__("query").PARAMS)}
 
 
 def _link(doc):

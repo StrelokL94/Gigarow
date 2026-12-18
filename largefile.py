@@ -20,6 +20,7 @@ from __future__ import annotations
 import codecs
 import cellstyle
 import glob
+import contextlib
 import hashlib
 import logging
 import json
@@ -265,6 +266,7 @@ class DiskDocument(Document):
         self.undo_stack, self.redo_stack = [], []
         self.dirty = False
         self.recipe, self.recipe_redo, self.version = [], [], 0
+        self.data_stamp = __import__("lookupindex").new_stamp()
         self.formula_errors = {}
         self.owned = set()
         self.stale_formulas = False
@@ -351,6 +353,17 @@ class DiskDocument(Document):
         return out
 
     @property
+    def _total(self):
+        """Rows in the data (counted when first needed after a step that was chained but not written yet)."""
+        if getattr(self, "_total_v", None) is None:
+            self._total_v = collect(self._plan(overlay=False).select(pl.len())).item()
+        return self._total_v
+
+    @_total.setter
+    def _total(self, v):
+        self._total_v = v
+
+    @property
     def n_rows(self):
         return self.view_n if self.view_path else self._total
 
@@ -411,12 +424,12 @@ class DiskDocument(Document):
     def _state(self):
         return (self.cache, list(self.steps), dict(self.overlay), dict(self.formulas), dict(self.formula_deps),
                 dict(self.formula_agg), self.filter_text, list(self.sort_spec), self.view_path, self.view_from,
-                self.view_n, self._total, self.stale_formulas, dict(self.formula_anchor),
+                self.view_n, self._total_v, self.stale_formulas, dict(self.formula_anchor),
                 [dict(r) for r in self.regions], set(self._empty_cols), cellstyle.snapshot(self))
 
     def _restore(self, st):
         (self.cache, self.steps, self.overlay, self.formulas, self.formula_deps, self.formula_agg,
-         self.filter_text, self.sort_spec, self.view_path, self.view_from, self.view_n, self._total,
+         self.filter_text, self.sort_spec, self.view_path, self.view_from, self.view_n, self._total_v,
          self.stale_formulas, self.formula_anchor, self.regions, self._empty_cols, styles) = st
         cellstyle.restore(self, styles)
         self.view_idx = True if self.view_path else None
@@ -458,6 +471,12 @@ class DiskDocument(Document):
         self.cache = self.src_cache
         self.view_path = None
         self._gc()
+        if self.src_cache in self.owned:          # made for this sheet only (a query, a combined folder)
+            _remove(self.src_cache)
+            self.owned.discard(self.src_cache)
+        for f in getattr(self, "_keep_files", ()):  # copies of other sheets read by merge steps
+            _remove(f)
+        self._keep_files = set()
 
     # ---- formulas
     def compile(self, text, anchor=None):
@@ -467,7 +486,7 @@ class DiskDocument(Document):
     def _compile_info(self, text, anchor=None):
         return self._compile_ex(text, anchor=anchor)
 
-    def _compile_ex(self, text, base=None, anchor=None):
+    def _compile_ex(self, text, base=None, anchor=None, few_rows=False):
         """Aggregates (SUM, COUNTIF...) are computed once with a streaming pass and used as numbers,
         so the formula itself works row by row and never needs the whole column in memory."""
         src = base if base is not None else self._plan()
@@ -480,7 +499,8 @@ class DiskDocument(Document):
         except Exception:  # noqa: BLE001
             schema = self.schema
         return compile_formula_ex(text, self.columns, schema, RID, cell_lookup=self._cell_lookup,
-                                  frame=_FrameProxy(self, base), scalar_eval=scalar, anchor_row=anchor)
+                                  frame=_FrameProxy(self, base), scalar_eval=scalar, anchor_row=anchor,
+                                  few_rows=few_rows)
 
     def _cell_lookup(self, col, row):
         rid = row - 1
@@ -512,14 +532,26 @@ class DiskDocument(Document):
             self.batch(run)
             rest = [x for x in items if x not in spill]
             return self.set_cells(rest) if rest else False
-        st = self._state()
         rids = self.rids_at([p for p, _, _ in items])
+        anchors = [(rid, x) for rid, x in zip(rids, items)
+                   if is_spill_formula(self._raw_formula_at(rid, x[1]) or "")]
+        if anchors:              # typing over a list formula clears its list: one pass over the file, one undo step
+            def wipe(d):
+                for rid, (_, c, t) in anchors:
+                    r = pl.Series([rid], dtype=pl.UInt32)
+                    d._release(c, r)
+                    d._scatter_values(c, r, pl.Series([t]))
+            self.batch(wipe)
+            done = {id(x) for _, x in anchors}
+            rest = [x for x in items if id(x) not in done]
+            return self.set_cells(rest) if rest else False
+        st = self._state()
         try:
             for rid, (_, c, t) in zip(rids, items):
                 r = pl.Series([rid], dtype=pl.UInt32)
                 if isinstance(t, str) and t.startswith("=") and len(t) > 1:
                     text = t.strip()
-                    expr, comp = self._compile_ex(text, anchor=rid)
+                    expr, comp = self._compile_ex(text, anchor=rid, few_rows=True)
                     self.overlay[(rid, c)] = collect(self._plan().with_columns(expr.alias("__v"))
                                                      .filter(pl.col(RID) == rid).select("__v")).item()
                     self._register_formula(c, text, rid, r, comp)
@@ -579,6 +611,8 @@ class DiskDocument(Document):
             self._queue(("whole", col, expr))
         else:
             self._queue(("formula", col, rids, expr))
+        if rids.len() and is_spill_formula(text):
+            self._spill_wide(col, text, int(rids[0]), comp)
 
     def put_formula(self, col, text, anchor, rids):
         return self.batch(lambda d: d._put_formula(col, text, anchor, rids))
@@ -664,13 +698,62 @@ class DiskDocument(Document):
             expr, _ = self._compile_ex(text, base=lf, anchor=self.formula_anchor.get(col))
             lf = lf.with_columns(expr.alias(col))
         for r in self.regions:
-            expr, _ = self._compile_ex(r["text"], base=lf, anchor=r["anchor"])
+            few = r["rids"].len() <= 5000
+            expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"], few_rows=few)
+            if few and not (comp.has_agg or comp.needs_order or comp.array_out):
+                lf = self._merge_few(lf, r["col"], r["rids"], expr)     # a few cells: computed only for them
+                continue
+            if few:
+                expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"])
             dt = lf.select(expr.alias("__t")).collect_schema()["__t"]
             lf = self._merge(lf, r["col"], r["rids"], expr, dt)
         return lf
 
+    def _merge_few(self, lf, col, rids, expr):
+        """A formula in a few cells of a huge file: evaluated for those rows only, then put in place."""
+        want = rids.cast(self._rid_dtype)
+        vals = collect(lf.filter(pl.col(RID).is_in(want.implode())).select(pl.col(RID), expr.alias("__nv")))
+        joined = lf.join(vals.lazy(), on=RID, how="left", maintain_order="left")
+        return self._merge(joined, col, rids, pl.col("__nv"), vals.schema["__nv"]).drop("__nv")
+
+    @contextlib.contextmanager
+    def deferred(self):
+        """Replaying many steps (Refresh, Applied steps): instead of each step writing the whole file again, the
+        steps are chained into one plan and the data is written ONCE at the end – one pass over the data."""
+        if getattr(self, "_defer", False):
+            yield
+            return
+        self._defer, self._defer_dirty, self._defer_view = True, False, False
+        try:
+            yield
+        finally:
+            self._defer = False
+            if self._defer_dirty:
+                self._rewrite()                      # writes the whole chain once (and builds the view)
+            elif self._defer_view:
+                self._rebuild_view()
+
+    def _flush_deferred(self):
+        """Write the chained steps now (a step is about to read all the data, better from a file)."""
+        self._defer = False
+        try:
+            self._rewrite()
+        finally:
+            self._defer, self._defer_dirty = True, False
+
     def _rewrite(self, fn=None, renumber=False):
         """Materialise everything (steps, edits, formulas, fn) into a new cache file."""
+        if getattr(self, "_defer", False) and not self.overlay and not self.stale_formulas and not self.regions:
+            def step(lf, f=fn, r=renumber):
+                if f:
+                    lf = f(lf)
+                return lf.drop(RID).with_row_index(RID) if r else lf
+            self.steps.append(step)
+            self._defer_dirty = True
+            self._refresh_meta()
+            self._total = None                       # counted only if something asks for it
+            self._defer_view = True
+            return
         lf = self._plan(overlay=True)
         if (self.overlay or self.stale_formulas) and (self.formulas or self.regions):
             lf = self._with_formulas(lf)
@@ -710,6 +793,9 @@ class DiskDocument(Document):
             if name in comp.deps:
                 raise FormulaError("A formula column cannot refer to itself")
             collect(self._plan(overlay=False).head(5).with_columns(expr.alias(name)))   # validate early
+            if comp.has_agg and getattr(self, "_defer", False) and self._defer_dirty:
+                self._flush_deferred()
+                expr, comp = self._compile_ex(text)
             if self.overlay or comp.has_agg:
                 # edits pending, or the formula needs other rows (lookups, SUM ...): computing it for every screen
                 # would repeat the whole job each time you scroll, so calculate it once and keep the values
@@ -748,6 +834,9 @@ class DiskDocument(Document):
         return lf
 
     def _rebuild_view(self):
+        if getattr(self, "_defer", False):
+            self._defer_view = True
+            return
         if not self.filter_text and not self.sort_spec:
             self.view_path, self.view_idx, self.view_n = None, None, 0
             return
@@ -926,10 +1015,13 @@ class DiskDocument(Document):
     @recorded
     def remove_duplicates(self, subset=None):
         def fn():
-            before = self._total
-            self._rewrite(lambda lf: lf.unique(subset=subset or self.columns, keep="first", maintain_order=True),
+            before = self._total_v
+            sub = list(subset or self.columns)        # fixed now: later steps may add columns
+            self._rewrite(lambda lf, sub=sub: lf.unique(subset=sub, keep="first", maintain_order=True),
                           renumber=True)
             self.regions = []
+            if before is None or self._total_v is None:          # (chained in a refresh: not counted)
+                return 0
             return before - self._total
         return self._mutate(fn)
 
@@ -1044,6 +1136,7 @@ class DiskDocument(Document):
         def fn():
             before = collect(self._plan().select(pl.col(col).null_count())).item()
             expr = cast_expr(col, kind, self.schema[col])
+            self._keep_errors(self._plan(), col, expr, kind)
             if self.overlay:
                 self._rewrite()
             self._add_step(lambda lf, e=expr, c=col: lf.with_columns(e.alias(c)))
@@ -1119,8 +1212,13 @@ class DiskDocument(Document):
     # ---- merge
     @recorded
     def join(self, other_path, left_key, right_key, how, opts=None):
-        other_cache, _ = convert_to_cache(other_path, opts)
-        other = pl.scan_parquet(other_cache).drop(RID)
+        if other_path.lower().endswith((".parquet", ".pq")) and opts is None:
+            other = pl.scan_parquet(other_path)          # read as it is (no converted copy needed)
+            if RID in other.collect_schema().names():
+                other = other.drop(RID)
+        else:
+            other_cache, _ = convert_to_cache(other_path, opts)
+            other = pl.scan_parquet(other_cache).drop(RID)
 
         def fn():
             o = other
@@ -1144,7 +1242,7 @@ class DiskDocument(Document):
             self.regions = []
             self.formulas, self.formula_deps = ({k: v for k, v in self.formulas.items() if k in self._schema},
                                                 {k: v for k, v in self.formula_deps.items() if k in self._schema})
-            return self._total
+            return self._total_v if getattr(self, "_defer", False) else self._total
         return self._mutate(fn)
 
     # ---- save (streaming)

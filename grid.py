@@ -412,7 +412,7 @@ class GridView(QAbstractScrollArea):
     def page(self):
         n = self.full_visible_rows() + 2
         ncols = self.doc.n_cols
-        busy = getattr(self.main, "_busy", False)
+        busy = getattr(self.main, "_busy", False) and getattr(self.main, "_busy_doc", None) in (None, self.doc)
         if busy and self._page is not None:
             return self._page            # the document is being changed in the background: show the last page
         F = self.nfrows()
@@ -470,6 +470,34 @@ class GridView(QAbstractScrollArea):
         job.sig.fail.connect(lambda m: None)
         from PySide6.QtCore import QThreadPool
         QThreadPool.globalInstance().start(job)
+
+    # ---- column quality bars (valid / empty / error), like Power Query's
+    def _quality(self):
+        """{column: (valid, empty, error) shares} for the bars under the headers, computed in the background."""
+        if not getattr(self.main, "quality_on", False):
+            return None
+        key = (getattr(self.doc, "data_stamp", None), id(self.doc), self.doc.filter_text,
+               tuple(map(tuple, self.doc.sort_spec or [])), self.doc.n_cols)
+        q = getattr(self, "_q", None)
+        if q is not None and q[0] == key:
+            return q[1]
+        if getattr(self, "_q_key", None) != key and not (getattr(self.main, "_busy", False)
+                                                         and getattr(self.main, "_busy_doc", None) in (None, self.doc)):
+            self._q_key = key
+            from autofilter import _Run
+            from PySide6.QtCore import QThreadPool
+            doc = self.doc
+            job = _Run(lambda: __import__("analysis").column_quality(doc))
+            self._q_job = job
+
+            def done(res, key=key):
+                if getattr(self, "_q_key", None) == key:
+                    self._q = (key, res)
+                    self.viewport().update()
+            job.sig.done.connect(done)
+            job.sig.fail.connect(lambda m: None)
+            QThreadPool.globalInstance().start(job)
+        return q[1] if q is not None else None
 
     def _page_styles(self, pg):
         """Styles of the cells on the page: manual formatting first, conditional-format rules on top."""
@@ -988,6 +1016,7 @@ class GridView(QAbstractScrollArea):
         sort = {c: d for c, d in (doc.sort_spec or [])}
         filt = doc.filter_text or ""
         filtered = set((getattr(doc, "col_filters", None) or {}).keys()) if filt else set()
+        quality = self._quality()
         top_h = round(hh * 0.42)
         fm_small = QFontMetrics(self.f_small)
         fm_hdr = QFontMetrics(self.f_hdr)
@@ -1048,6 +1077,16 @@ class GridView(QAbstractScrollArea):
             p.drawText(QRect(left, top_h, right - left, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, label)
             p.setPen(QColor(t["grid"]))
             p.drawLine(x + w - 1, 4, x + w - 1, hh - 4)
+            if quality and name in quality:          # valid (green) · empty (grey) · error (red)
+                ok, empty, bad = quality[name]
+                bx, bw, by = x + 3, max(1, w - 7), hh - 5
+                p.fillRect(bx, by, bw, 3, QColor(t["grid"]))
+                g = round(bw * ok)
+                r_ = round(bw * bad)
+                if g:
+                    p.fillRect(bx, by, g, 3, QColor("#2e9e5b"))
+                if r_:
+                    p.fillRect(bx + bw - r_, by, r_, 3, QColor("#d1342f"))
         p.setPen(QColor(t["border"]))
         p.drawLine(cx0, hh - 1, cx1, hh - 1)
         if self.sbh:

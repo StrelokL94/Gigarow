@@ -17,13 +17,13 @@ import urllib.request
 
 import polars as pl
 from PySide6.QtCore import (QObject, QPoint, QRunnable, QSettings, QSize, Qt,
-                            QThreadPool, QTimer, QUrl, Signal)
+                            QThread, QThreadPool, QTimer, QUrl, Signal)
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QStackedWidget,
                                QDialogButtonBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout,
                                QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-                               QProgressDialog, QPushButton,
+                               QProgressBar, QProgressDialog, QPushButton,
                                QTableWidget, QTabWidget, QTextEdit, QToolButton,
                                QVBoxLayout, QWidget, QWidgetAction)
 
@@ -898,6 +898,8 @@ class MainWindow(QMainWindow):
         self.pool = QThreadPool.globalInstance()
         self._jobs = set()
         self._busy = False
+        self._busy_doc = None          # the sheet a background calculation is changing (None: a modal task)
+        self._busy_label = ""
         self.find_dlg = None
         self.clipboard_note = ""
         self._clip = None
@@ -911,6 +913,10 @@ class MainWindow(QMainWindow):
         if os.path.exists(icon):
             self.setWindowIcon(QIcon(icon))
         self._build_actions()
+        self.quality_on = self.settings.value("quality_bars", "false") == "true"
+        self.actions["quality_bars"].blockSignals(True)
+        self.actions["quality_bars"].setChecked(self.quality_on)
+        self.actions["quality_bars"].blockSignals(False)
         self._build_ribbon()
 
         central = QWidget()
@@ -967,7 +973,8 @@ class MainWindow(QMainWindow):
         self.tabs.tabBar().customContextMenuRequested.connect(self.tab_menu)
         self.edit_sheet = None           # the sheet where a cell / formula-bar entry is open
         self.tabs.currentChanged.connect(lambda *_: (self._tab_changed_edit(), self.update_status(),
-                                                     self.on_current_changed(), self.on_selection_changed()))
+                                                     self.on_current_changed(), self.on_selection_changed(),
+                                                     self._steps_follow()))
         self.add_sheet_btn = QToolButton()
         self.add_sheet_btn.setObjectName("AddSheet")
         self.add_sheet_btn.setToolTip(tr("New sheet"))
@@ -988,6 +995,26 @@ class MainWindow(QMainWindow):
         self.profile_dock.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea)
         self.addDockWidget(Qt.RightDockWidgetArea, self.profile_dock)
         self.profile_dock.hide()
+        from steps_ui import AutoRefresh, StepsPanel
+        self.steps_panel = StepsPanel(self)
+        self.steps_dock = QDockWidget(tr("Applied steps"), self)
+        self.steps_dock.setObjectName("StepsDock")
+        self.steps_dock.setWidget(self.steps_panel)
+        self.steps_dock.setAllowedAreas(Qt.RightDockWidgetArea | Qt.LeftDockWidgetArea)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.steps_dock)
+        self.steps_dock.hide()
+        self.steps_dock.visibilityChanged.connect(lambda on: (self.actions["steps_panel"].blockSignals(True),
+                                                              self.actions["steps_panel"].setChecked(on),
+                                                              self.actions["steps_panel"].blockSignals(False),
+                                                              on and self.steps_panel.load_sheet()))
+        self.auto_refresh = AutoRefresh(self)
+        import query as _query
+        try:
+            _query.PARAMS.update(json.loads(self.settings.value("query_params", "{}") or "{}"))
+        except ValueError:
+            pass
+        _query.SHEET_LOOKUP = lambda t: self.find_sheet_doc(t)
+        self.last_report = None
         self.profile_dock.visibilityChanged.connect(lambda on: (self.actions["profile"].blockSignals(True),
                                                                 self.actions["profile"].setChecked(on),
                                                                 self.actions["profile"].blockSignals(False),
@@ -1014,6 +1041,24 @@ class MainWindow(QMainWindow):
         self._open_timer.timeout.connect(lambda: self.lbl_open.setText(""))
         sb.addWidget(self.lbl_open)
         sb.addWidget(self.lbl_info, 1)
+        self.bg_box = QWidget()                       # a calculation running in the background (window stays usable)
+        bl = QHBoxLayout(self.bg_box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        self.bg_label = QLabel()
+        self.bg_bar = QProgressBar()
+        self.bg_bar.setRange(0, 0)
+        self.bg_bar.setMaximumWidth(110)
+        self.bg_bar.setMaximumHeight(12)
+        self.bg_bar.setTextVisible(False)
+        self.bg_cancel = QPushButton(tr("Cancel"))
+        self.bg_cancel.setFlat(True)
+        bl.addWidget(self.bg_label)
+        bl.addWidget(self.bg_bar)
+        bl.addWidget(self.bg_cancel)
+        self.bg_box.hide()
+        self._bg_cancel_fn = None
+        self.bg_cancel.clicked.connect(lambda: self._bg_cancel_fn() if self._bg_cancel_fn else None)
+        sb.addPermanentWidget(self.bg_box)
         sb.addPermanentWidget(self.lbl_sel)
         sb.addPermanentWidget(self.lbl_cpu)
         self.zoom_ctl = ZoomControl()
@@ -1058,12 +1103,23 @@ class MainWindow(QMainWindow):
         if checkable:
             a.toggled.connect(lambda on: fn(on))
         else:
-            a.triggered.connect(lambda *_: fn())
+            def run(*_):
+                if key not in self._SAFE_WHILE_BUSY and self._busy_doc is not None and self.read_only_blocked():
+                    return
+                fn()
+            a.triggered.connect(run)
         self.actions[key] = a
         if icon:
             self._icons[key] = icon
         self.addAction(a)
         return a
+
+    # what can still be done on a sheet whose data is being calculated in the background (only looking)
+    _SAFE_WHILE_BUSY = {"new", "open", "open_opts", "copy", "select_all", "goto", "help", "about", "updates", "logs",
+                        "notices", "settings", "zoom_in", "zoom_out", "zoom_100", "dark", "shortcuts", "tour",
+                        "feedback", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze",
+                        "gd_csv", "gd_excel", "gd_folder", "gd_json", "gd_parquet", "gd_web", "gd_sqlite", "gd_odbc",
+                        "gd_db", "gd_clip", "quit", "steps_panel", "params", "quality_bars"}
 
     def _build_actions(self):
         self.actions = {}
@@ -1140,10 +1196,28 @@ class MainWindow(QMainWindow):
         A("gd_parquet", "From Parquet…", gd.parquet, icon="layers")
         A("gd_web", "From Web…", gd.web, icon="globe")
         A("gd_sqlite", "From SQLite database…", gd.sqlite, icon="database")
-        A("gd_odbc", "From SQL Server, MySQL, PostgreSQL… (ODBC)", gd.odbc, icon="database")
+        A("gd_db", "From PostgreSQL, MySQL, SQL Server…", gd.database, icon="database",
+          tip="Connect to a database without installing a driver; big results stream to disk")
+        A("gd_odbc", "From other databases (ODBC)…", gd.odbc, icon="database")
         A("gd_clip", "From Clipboard", gd.clipboard, icon="clipboard-paste")
         A("refresh", "Refresh", gd.refresh, "Alt+F5", icon="refresh-cw",
           tip="Load this sheet's source again (file, folder, database or web)")
+        A("refresh_all", "Refresh all", self.refresh_all, "Ctrl+Alt+F5", icon="refresh-cw",
+          tip="Refresh every sheet that has a source, in the right order (sheets that read other sheets last)")
+        A("steps_panel", "Applied steps", self.toggle_steps, icon="layers", checkable=True,
+          tip="The source and the recorded steps of this sheet: preview, edit, reorder, delete, then apply")
+        A("params", "Parameters…", self.edit_params, icon="braces",
+          tip="Values such as a folder or a year that sources can use as {Name}")
+        A("ref_sheet", "Reference this sheet", self.reference_sheet, icon="copy",
+          tip="A new sheet that starts from this sheet's result and has its own steps")
+        A("append_sheets", "Append sheets…", self.append_sheets, icon="rows-3",
+          tip="Stack the rows of several open sheets into a new sheet (refreshable)")
+        A("merge_sheet", "Merge with sheet…", self.merge_with_sheet, icon="merge",
+          tip="Bring columns from another open sheet by a key column (a step that Refresh repeats)")
+        A("quality_bars", "Column quality bars", self.toggle_quality, icon="list-checks", checkable=True,
+          tip="A thin bar under each header: valid (green), empty (grey) and errors (red) in the first 10,000 rows")
+        A("conv_errors", "Conversion errors", self.show_conversion_errors, icon="info",
+          tip="Rows whose values could not be converted by a Change type step")
         A("sample", "Open sample data (1M rows)", self.open_sample, icon="sparkles")
         A("updates", "Check for updates", lambda: self.check_updates(manual=True), icon="refresh-cw")
         A("logs", "Open log folder", lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(__import__("crash").log_dir())),
@@ -1194,11 +1268,11 @@ class MainWindow(QMainWindow):
         A("compare", "Compare two sheets…", self.compare_sheets, icon="git-compare")
         A("quality", "Data quality report", self.quality_report, icon="list-checks",
           tip="Per column: empty cells, distinct values, extra spaces, numbers stored as text, duplicates")
-        A("sample", "Random sample…", self.random_sample, icon="sparkles",
+        A("rand_sample", "Random sample…", self.random_sample, icon="sparkles",
           tip="Copy a random sample of the rows into a new sheet to explore quickly")
         A("split_file", "Split into several files…", self.split_file, icon="split",
           tip="Cut the sheet into files of N rows each, or one file per value of a column")
-        A("by_date", "Group by date…", self.group_by_date, icon="calendar-days",
+        A("by_date", "Group by date…", self.group_by_date, icon="calendar",
           tip="Totals per day, week, month, quarter or year")
         A("match_names", "Match names…", self.match_names, icon="spell-check",
           tip="Match company or person names written differently (Ltd, GmbH, accents, capitals)")
@@ -1303,7 +1377,7 @@ class MainWindow(QMainWindow):
         for k in ("freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze"):
             self.freeze_menu.addAction(a[k])
         self.getdata_menu = QMenu(tr("Get data"), self)
-        for k in ("gd_csv", "gd_excel", "gd_folder", "gd_json", "gd_parquet", None, "gd_sqlite", "gd_odbc", None,
+        for k in ("gd_csv", "gd_excel", "gd_folder", "gd_json", "gd_parquet", None, "gd_db", "gd_sqlite", "gd_odbc", None,
                   "gd_web", "gd_clip"):
             self.getdata_menu.addSeparator() if k is None else self.getdata_menu.addAction(a[k])
         self.getdata_menu.addSeparator()
@@ -1403,12 +1477,16 @@ class MainWindow(QMainWindow):
         g.large(a["gd_csv"], text=tr("Text/\nCSV"))
         g.small(a["gd_web"], text=tr("From Web")); g.small(a["gd_folder"], text=tr("From Folder"))
         g.small(a["gd_excel"], text=tr("From Excel")); g.end_column()
-        g.small(a["gd_odbc"], text=tr("From Database")); g.small(a["gd_clip"], text=tr("From Clipboard"))
+        g.small(a["gd_db"], text=tr("From Database")); g.small(a["gd_clip"], text=tr("From Clipboard"))
         rs = QAction(ui_icon("folder-clock", 16), tr("Recent sources"), self)
         self._icons_extra.append((rs, "folder-clock"))
         g.small(rs, self.sources_menu); g.end_column()
         g = p.group(tr("Queries"))
-        g.large(a["refresh"]); g.small(a["join"]); g.small(a["export_view"]); g.end_column()
+        g.large(a["refresh"]); g.large(a["steps_panel"], text=tr("Applied\nsteps"))
+        g.small(a["refresh_all"]); g.small(a["params"]); g.small(a["conv_errors"], text=tr("Errors")); g.end_column()
+        g.small(a["ref_sheet"], text=tr("Reference")); g.small(a["append_sheets"], text=tr("Append"))
+        g.small(a["merge_sheet"], text=tr("Merge sheets")); g.end_column()
+        g.small(a["quality_bars"], text=tr("Quality bars")); g.small(a["join"]); g.small(a["export_view"]); g.end_column()
         g = p.group(tr("Clean & fix"))
         cl = QAction(ui_icon("brush-cleaning", 32), tr("Clean"), self)
         cl.triggered.connect(lambda: self.clean_menu.exec(QCursor.pos()))
@@ -1430,7 +1508,7 @@ class MainWindow(QMainWindow):
         g = p.group(tr("Analysis"))
         g.large(a["pivot"]); g.large(a["chart"]); g.small(a["group"], text=tr("Group by")); g.small(a["compare"], text=tr("Compare"))
         g.small(a["sql"], text=tr("SQL query")); g.end_column()
-        g.small(a["quality"], text=tr("Data quality")); g.small(a["sample"], text=tr("Random sample")); g.small(a["by_date"], text=tr("Group by date")); g.end_column()
+        g.small(a["quality"], text=tr("Data quality")); g.small(a["rand_sample"], text=tr("Random sample")); g.small(a["by_date"], text=tr("Group by date")); g.end_column()
         g.small(a["split_file"], text=tr("Split file")); g.small(a["match_names"], text=tr("Match names")); g.end_column()
         g = p.group(tr("Automation"))
         g.large(a["recipe_show"], text=tr("Recorded\nsteps")); g.large(a["recipe_apply"], text=tr("Apply\nrecipe"))
@@ -1519,20 +1597,31 @@ class MainWindow(QMainWindow):
     def error(self, msg):
         QMessageBox.warning(self, APP_NAME, tr(msg))
 
-    def run_task(self, label, fn, on_done=None, cancellable=False, watch=None):
+    def busy_with(self, doc):
+        """True while a background calculation is changing this sheet's data."""
+        return self._busy and self._busy_doc is not None and self._busy_doc is doc
+
+    def run_task(self, label, fn, on_done=None, cancellable=False, watch=None, background=None):
+        """Run fn in a worker thread. background=<document>: no window-blocking dialog; only that sheet waits
+        (the rest of the window can still be used), with the progress shown in the status bar."""
         if self._busy:
+            self.statusBar().showMessage(tr("Wait a moment – still working on: ") + self._busy_label, 5000)
             return
         label = tr(label)
         self._busy = True
-        dlg = QProgressDialog(label, None, 0, 0, self)
-        dlg.setWindowTitle(APP_NAME)
-        dlg.setWindowModality(Qt.WindowModal)
-        dlg.setMinimumDuration(0)
-        if not cancellable:
-            dlg.setCancelButton(None)
-        else:
-            dlg.setCancelButtonText(tr("Cancel"))
-        dlg.hide()
+        self._busy_label = label.rstrip("…")
+        self._busy_doc = background
+        dlg = None
+        if background is None:
+            dlg = QProgressDialog(label, None, 0, 0, self)
+            dlg.setWindowTitle(APP_NAME)
+            dlg.setWindowModality(Qt.WindowModal)
+            dlg.setMinimumDuration(0)
+            if not cancellable:
+                dlg.setCancelButton(None)
+            else:
+                dlg.setCancelButtonText(tr("Cancel"))
+            dlg.hide()
         t0 = time.time()
         tick = QTimer(self)
         def tick_label():
@@ -1542,18 +1631,33 @@ class MainWindow(QMainWindow):
                 if done_b:
                     extra = f" – {done_b / 1024 ** 3:.2f} GB written" if done_b > 1024 ** 3 else \
                         f" – {done_b / 1024 ** 2:.0f} MB written"
+            if dlg is None:
+                self.bg_label.setText(f"{label} {time.time() - t0:.0f} s")
+                return
             dlg.setLabelText(tr(f"{label}\n{time.time() - t0:.0f} s{extra or ' – using all CPU cores'}"))
         tick.timeout.connect(tick_label)
         tick.start(500)
-        QTimer.singleShot(250, lambda: dlg.show() if self._busy else None)
+        if dlg is not None:
+            QTimer.singleShot(250, lambda: dlg.show() if self._busy else None)
+        else:
+            self.bg_label.setText(label)
+            self.bg_label.setToolTip(tr("Calculating in the background. You can scroll, switch sheets and work "
+                                        "in other sheets meanwhile; this sheet can be edited again when it is done."))
+            self.bg_cancel.setVisible(cancellable)
+            self.bg_box.show()
         job = _Job(fn)
         job.cancelled = False
         self._jobs.add(job)
 
         def finish():
             tick.stop()
-            dlg.close()
+            if dlg is not None:
+                dlg.close()
+            else:
+                self.bg_box.hide()
+                self._bg_cancel_fn = None
             self._busy = False
+            self._busy_doc = None
             self._jobs.discard(job)
             self.lbl_info.setToolTip(f"Last operation: {time.time() - t0:.2f} s")
 
@@ -1577,7 +1681,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr("Cancelled."), 6000)
 
         if cancellable:
-            dlg.canceled.connect(cancel)
+            if dlg is not None:
+                dlg.canceled.connect(cancel)
+            else:
+                self._bg_cancel_fn = cancel
 
         def ok(res):
             if job.cancelled:
@@ -1603,8 +1710,15 @@ class MainWindow(QMainWindow):
         job.sig.fail.connect(fail)
         self.pool.start(job)
 
+    def _steps_follow(self):
+        p = getattr(self, "steps_panel", None)
+        if p is not None and p.isVisible() and p.sheet is not self.sheet():
+            p.load_sheet()
+
     def after_change(self, sheet=None):
         sheet = sheet or self.sheet()
+        if getattr(self, "steps_panel", None) is not None:
+            QTimer.singleShot(0, self.steps_panel.sync)
         if not sheet:
             return
         sheet.full_refresh()
@@ -1676,7 +1790,8 @@ class MainWindow(QMainWindow):
                     "cf_clear_all", "validation", "flash_fill", "fmt_bold", "fmt_italic", "fmt_underline", "fmt_left", "fmt_center", "fmt_right", "fmt_fg", "fmt_bg", "fmt_clear", "freeze_panes", "freeze_top", "freeze_first", "freeze_here", "unfreeze", "hide_cols", "unhide_cols",
                     "save_project", "pdf", "clean_trim", "clean_clean", "clean_upper", "clean_lower", "clean_proper", "fill_blanks_down",
                     "fill_blanks_with", "remove_empty", "first_row_headers", "split_col", "merge_cols", "fix_spelling", "dup_highlight",
-                    "dup_show", "compare", "sql", "pivot", "quality", "sample", "split_file", "by_date", "match_names")
+                    "dup_show", "compare", "sql", "pivot", "quality", "rand_sample", "split_file", "by_date", "match_names",
+                    "steps_panel", "ref_sheet", "append_sheets", "merge_sheet", "conv_errors")
 
     def _update_enabled(self):
         has = self.tabs.count() > 0
@@ -1741,6 +1856,10 @@ class MainWindow(QMainWindow):
         s = self.sheet()
         if s and getattr(s, "loading", False):
             self.statusBar().showMessage(tr("Still loading the file – editing is possible in a moment."), 4000)
+            return True
+        if s and self.busy_with(s.doc):
+            self.statusBar().showMessage(tr("This sheet is still calculating – you can edit it again in a moment "
+                                            "(other sheets can be used meanwhile)."), 5000)
             return True
         return False
 
@@ -2058,19 +2177,31 @@ class MainWindow(QMainWindow):
 
     def edit_cells(self, sheet, items):
         import validation
+        if self.busy_with(sheet.doc):
+            self.read_only_blocked()
+            sheet.full_refresh()
+            return
         msg = validation.first_error(sheet.doc, items)
         if msg:
             self.error(msg)
             sheet.full_refresh()
             return
+        doc = sheet.doc
+        heavy = any(isinstance(t, str) and t.startswith("=") and len(t) > 1 for _, _, t in items) and \
+            (doc.large or doc.n_rows > 200_000)
+        if heavy:                 # a formula on a big table: calculated in the background, the window stays usable
+            def work():
+                if doc.set_cells(items):
+                    doc.commit()
+            return self.run_task("Calculating the formula…", work, lambda _: self.after_change(sheet), background=doc)
         try:
-            need = sheet.doc.set_cells(items)
+            need = doc.set_cells(items)
         except Exception as e:  # noqa: BLE001
             self.error(str(e).split("\n\nThis error occurred")[0])
             sheet.full_refresh()
             return
         if need:
-            self.run_task("Recalculating formulas…", sheet.doc.commit, lambda _: self.after_change(sheet))
+            self.run_task("Recalculating formulas…", doc.commit, lambda _: self.after_change(sheet), background=doc)
         else:
             self.after_change(sheet)
 
@@ -2083,7 +2214,7 @@ class MainWindow(QMainWindow):
             if select is not None:
                 s.grid.select_block(select)
         if force_task or self._big(s, (select[2] - select[0] + 1) * (select[3] - select[1] + 1) if select else 0):
-            self.run_task(label, fn, done)
+            self.run_task(label, fn, done, background=s.doc)
         else:
             try:
                 fn()
@@ -2655,6 +2786,8 @@ class MainWindow(QMainWindow):
         for d in tabs:
             t = d.title.lower()
             if want in (t, os.path.splitext(t)[0], analysis.table_name(d.title, set())):
+                if self.busy_with(d) and QThread.currentThread() is self.thread():
+                    raise FormulaError(f"The sheet '{d.title}' is still calculating – try again in a moment.")
                 return d
         for d in tabs:
             if (getattr(d, "table", None) or {}).get("name", "").lower() == want:
@@ -3485,6 +3618,15 @@ class MainWindow(QMainWindow):
 
     def apply_sheet_state(self, sh, state):
         g = sh.grid
+        if state.get("auto_refresh"):
+            sh.doc.auto_refresh = dict(state["auto_refresh"])
+            QTimer.singleShot(0, self.auto_refresh.update)
+        if state.get("query_title") and getattr(sh.doc, "query", None):
+            sh.doc.query_title = state["query_title"]
+        if state.get("params"):
+            import query
+            for k, v in state["params"].items():
+                query.PARAMS.setdefault(k, v)
         g.colw.update({k: int(v) for k, v in (state.get("widths") or {}).items()})
         g.formats = dict(state.get("formats") or {})
         sh.doc.col_formats = dict(g.formats)
@@ -3612,6 +3754,8 @@ class MainWindow(QMainWindow):
         w = self.tabs.widget(i)
         if not w:
             return
+        if self.busy_with(w.doc):
+            return self.statusBar().showMessage(tr("This sheet is still calculating – close it when it is done."), 5000)
         if w.doc.dirty:
             r = QMessageBox.question(self, APP_NAME, f"'{w.doc.title}' has unsaved changes. Close anyway?")
             if r != QMessageBox.Yes:
@@ -3621,6 +3765,7 @@ class MainWindow(QMainWindow):
             w.grid.editor.hide()
             self.editor_finished()
         self.tabs.removeTab(i)
+        QTimer.singleShot(0, self.auto_refresh.update)
         try:
             w.doc.close()
         except Exception:  # noqa: BLE001
@@ -3644,6 +3789,10 @@ class MainWindow(QMainWindow):
         _remove(sc + ".json")
 
     def closeEvent(self, e):
+        if self._busy and self._busy_doc is not None and QMessageBox.question(
+                self, APP_NAME, tr("A calculation is still running. Exit anyway?")) != QMessageBox.Yes:
+            e.ignore()
+            return
         dirty = [self.tabs.widget(i).doc.title for i in range(self.tabs.count()) if self.tabs.widget(i).doc.dirty]
         if dirty and QMessageBox.question(self, APP_NAME, "Unsaved changes in:\n" + "\n".join(dirty) +
                                           "\n\nExit anyway?") != QMessageBox.Yes:
@@ -3686,7 +3835,7 @@ class MainWindow(QMainWindow):
             self.after_change(s)
             if then:
                 then(res)
-        self.run_task(label, fn, done)
+        self.run_task(label, fn, done, background=s.doc)
 
     def quick_sort(self, desc):
         col = self.current_col()
@@ -3938,6 +4087,8 @@ class MainWindow(QMainWindow):
             self._doc_task("Adding column…", lambda: s.doc.add_column(name, at))
 
     def rename_column(self, section=None):
+        if self.read_only_blocked():
+            return
         s = self.sheet()
         if not s:
             return
@@ -3984,6 +4135,8 @@ class MainWindow(QMainWindow):
     def move_columns(self, s, c0, c1, gap):
         """Move columns c0..c1 to the gap before column index `gap` (0 = first, n_cols = last).
         Formulas follow the cells they refer to, like Excel."""
+        if self.read_only_blocked():
+            return
         doc = s.doc
         names = doc.columns[c0:c1 + 1]
         new_index = gap if gap < c0 else gap - len(names)
@@ -4077,6 +4230,116 @@ WORKING LIKE EXCEL
                           f"{tr('CPU threads available')}: {os.cpu_count()}<br><br>"
                           f"<a href='{WEBSITE}'>{WEBSITE}</a><br>"
                           f"{tr('Your data never leaves this computer.')}")
+
+    # ---- queries (like Power Query)
+    def toggle_steps(self, on):
+        self.steps_dock.setVisible(bool(on))
+        if on:
+            self.steps_panel.load_sheet()
+
+    def toggle_quality(self, on):
+        self.quality_on = bool(on)
+        self.settings.setValue("quality_bars", "true" if on else "false")
+        for i in range(self.tabs.count()):
+            g = self.tabs.widget(i).grid
+            g._q = g._q_key = None
+            g.viewport().update()
+
+    def edit_params(self):
+        import query
+        from steps_ui import ParamsDialog
+        d = ParamsDialog(self, query.PARAMS)
+        if not d.exec():
+            return
+        query.PARAMS.clear()
+        query.PARAMS.update(d.params())
+        self.settings.setValue("query_params", json.dumps(query.PARAMS))
+        used = [self.tabs.widget(i) for i in range(self.tabs.count())
+                if query.params_used(query.spec_of(self.tabs.widget(i).doc) or {})]
+        self.auto_refresh.update()
+        if used and QMessageBox.question(self, APP_NAME, tr(f"{len(used)} sheet(s) use parameters. "
+                                                            "Refresh them now?")) == QMessageBox.Yes:
+            self._refresh_chain(used)
+
+    def refresh_all(self):
+        import query
+        sheets = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        sheets = [sh for sh in sheets if query.spec_of(sh.doc)]
+        if not sheets:
+            return self.error("No sheet here has a source to refresh.")
+        self._refresh_chain(sheets)
+
+    def _refresh_chain(self, sheets):
+        """Refresh sheets one after another; a sheet that reads other sheets comes after them."""
+        import query
+        by_doc = {id(sh.doc): sh for sh in sheets}
+        order = [by_doc[id(d)] for d in query.refresh_order([sh.doc for sh in sheets]) if id(d) in by_doc]
+        pwds = {}
+        for sh in order:                          # passwords first, so the chain can run unattended
+            ok, pwd = self.getdata.ask_password(query.spec_of(sh.doc), "Refresh all")
+            if not ok:
+                return
+            pwds[id(sh)] = pwd
+        t0 = time.time()
+
+        def step(i):
+            if i >= len(order):
+                return self.statusBar().showMessage(tr(f"Refreshed {len(order)} sheet(s) in {time.time() - t0:.1f} s"),
+                                                    10000)
+            sh = order[i]
+            if self.tabs.indexOf(sh) < 0:
+                return step(i + 1)
+            self.getdata.rebuild(sh, [dict(x) for x in getattr(sh.doc, "recipe", []) or []], pwd=pwds[id(sh)],
+                                 then=lambda _doc: QTimer.singleShot(0, lambda: step(i + 1)), quiet=True)
+        step(0)
+
+    def reference_sheet(self):
+        s = self.sheet()
+        if not s:
+            return
+        self._query_sheet({"kind": "sheet", "sheet": s.doc.title}, self._unique_title(f"{s.doc.title} (2)"))
+
+    def append_sheets(self):
+        from steps_ui import PickSheetsDialog
+        titles = [self.tabs.widget(i).doc.title for i in range(self.tabs.count())]
+        if len(titles) < 2:
+            return self.error("Open the sheets to append first (each in its own tab).")
+        d = PickSheetsDialog(self, titles, self.sheet().doc.title if self.sheet() else None)
+        if not d.exec() or len(d.chosen()) < 2:
+            return
+        self._query_sheet({"kind": "append", "sheets": d.chosen()}, self._unique_title(tr("Appended")))
+
+    def _query_sheet(self, spec, title):
+        import query
+
+        def done(doc):
+            doc.dirty = True
+            self.add_doc(doc)
+        self.run_task(f"Building {title}…", lambda: query.load_source(spec, title=title), done, cancellable=True)
+
+    def merge_with_sheet(self):
+        from steps_ui import MergeSheetDialog
+        s = self.sheet()
+        others = [self.tabs.widget(i).doc for i in range(self.tabs.count()) if self.tabs.widget(i) is not s]
+        if not s or not others:
+            return self.error("Open the other sheet first (each sheet in its own tab).")
+        d = MergeSheetDialog(self, s.doc, others)
+        if not d.exec():
+            return
+        other, lk, rk, how = d.values()
+        self._doc_task("Merging sheets…", lambda: s.doc.join_sheet(other, lk, rk, how),
+                       lambda n: self.statusBar().showMessage(tr(f"Merged with “{other}” – {s.doc.n_rows:,} rows."),
+                                                              8000))
+
+    def show_conversion_errors(self):
+        s = self.sheet()
+        errs = getattr(s.doc, "error_rows", None) if s else None
+        if not errs:
+            return self.statusBar().showMessage(tr("No conversion errors in this sheet."), 5000)
+        for e in errs[-5:]:
+            self._new_sheet_from(e["rows"], tr(f"Errors – {e['col']}"))
+        self.statusBar().showMessage(tr(f"{sum(e['count'] for e in errs):,} values could not be converted "
+                                        "(up to 100,000 rows of each are listed)."), 10000)
 
     def recipe_dialog(self):
         s = self.sheet()

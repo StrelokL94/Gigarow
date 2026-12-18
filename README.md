@@ -34,13 +34,26 @@ Python 3.10 – 3.13.
 - **Fill handle** (drag or double-click), Ctrl+D / Ctrl+R / Ctrl+Enter, series (numbers, dates, months,
   weekdays, Item 1…), copy/paste that adjusts references, paste values, AutoSum, undo/redo
 - 190+ Excel functions (lookups with match modes, UNIQUE/SORT/FILTER lists, TEXT formats, finance, statistics), all of them working across sheets (`Sheet2!A:A`, `Sheet2!C5`, `Sheet2!A1:C9`), live **formula columns**, single-cell formulas
+- **Lists several columns wide** like Excel 365: `=UNIQUE(A:B)`, `=SORT(A:C,2,-1)`, TRANSPOSE, CHOOSECOLS, CHOOSEROWS, HSTACK, VSTACK
+- **Lookup indexes**: many XLOOKUP / MATCH cells into the same big column reuse one index (milliseconds per cell)
+- **Background calculation**: a heavy formula on a big sheet does not lock the window; other sheets stay usable
 - **Excel-style AutoFilter**: ▾ button on every column header with sort, value check boxes (search, Select all,
   Blanks), Text / Number / Date filters (contains, begins with, between, Top 10, above average, this month…),
   filters on several columns combined; Advanced filter with a formula
 - **Get Data** like Excel: Text/CSV import with preview (file origin, delimiter, type detection), Excel workbook
-  navigator, combine all files of a folder, JSON, Parquet, SQLite, SQL Server / MySQL / PostgreSQL / Access via
-  ODBC (table navigator or SQL query), web (CSV/Excel/JSON files or the tables of a web page), clipboard;
+  navigator, combine all files of a folder, JSON, Parquet, SQLite, **PostgreSQL / MySQL / MariaDB / SQL Server
+  built in (no driver to install; big results stream to disk)**, other databases via ODBC (table navigator or SQL
+  query), web (CSV/Excel/JSON files or the tables of a web page; Google Drive / Dropbox / OneDrive share links),
+  cloud storage (`s3://`, `gs://`, `az://` CSV and Parquet), clipboard;
   Recent sources and **Refresh** (Alt+F5) to reload a sheet's source
+- **Queries like Power Query**: the **Applied steps** panel shows the source and every recorded step – click a step
+  to preview the data at that point, edit, rename, reorder or delete steps, change the source, then apply; big files
+  replay all steps in one pass. **Refresh all** (Ctrl+Alt+F5) in dependency order; sheets can **reference** other
+  sheets, **append** several sheets and **merge** with another sheet as refreshable steps; **parameters** such as
+  `{Folder}` or `{Year}` in sources; folders refresh by reading only new or changed files; databases can fetch
+  **only new rows**; values a type change cannot convert are kept aside (**Conversion errors**); a short
+  **change report** after each refresh; **automatic refresh** when the source changes or every N minutes;
+  **column quality bars** under the headers
 - **Project files (.gigarow)**: all open sheets with formulas, filters, sorting, number formats, column widths,
   conditional formatting, frozen and hidden columns; **auto-save every 4 minutes and crash recovery**;
   big files show their first rows at once while the rest loads

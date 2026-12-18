@@ -5,3 +5,6 @@ fastexcel>=0.11
 xlsxwriter>=3.1
 tzdata>=2024.1
 pyodbc>=5; sys_platform == "win32"
+pg8000>=1.30
+PyMySQL>=1.1
+python-tds>=1.15

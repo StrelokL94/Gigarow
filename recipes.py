@@ -9,7 +9,7 @@ from formula import FormulaError
 RECIPE_OPS = {"add_formula_column", "materialize", "set_sort", "set_filter", "clear_view", "remove_duplicates",
               "add_column", "delete_columns", "rename_column", "move_column", "cast_column", "replace_all", "join",
               "move_columns", "clean_text", "split_column", "merge_columns", "fill_down", "fill_blanks", "map_values",
-              "remove_empty_rows"}
+              "remove_empty_rows", "join_sheet", "first_row_as_headers"}
 FORMAT = "gigarow-recipe"
 
 
@@ -36,6 +36,8 @@ def recorded(fn):
 
 
 def describe(step) -> str:
+    if step.get("label"):                           # a name the user gave the step (Applied steps panel)
+        return step["label"]
     op, a, k = step["op"], step.get("args", []), step.get("kwargs", {})
     g = lambda i, key=None, default=None: a[i] if len(a) > i else k.get(key, default)  # noqa: E731
     if op == "add_formula_column":
@@ -82,12 +84,17 @@ def describe(step) -> str:
         return f"Fix {len(g(1, 'mapping') or {})} spellings in {g(0, 'col')}"
     if op == "remove_empty_rows":
         return "Remove empty rows"
+    if op == "join_sheet":
+        return f"Merge with sheet “{g(0, 'sheet')}” on {g(1, 'left_key')} = {g(2, 'right_key')} ({g(3, 'how')})"
+    if op == "first_row_as_headers":
+        return "Use first row as headers"
     return op
 
 
 def to_json(steps) -> str:
     return json.dumps({"format": FORMAT, "version": 1,
-                       "steps": [{"op": s["op"], "args": s["args"], "kwargs": s["kwargs"]} for s in steps]},
+                       "steps": [dict({"op": s["op"], "args": s["args"], "kwargs": s["kwargs"]},
+                                      **({"label": s["label"]} if s.get("label") else {})) for s in steps]},
                       indent=1, ensure_ascii=False)
 
 

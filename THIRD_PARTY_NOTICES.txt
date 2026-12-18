@@ -19,6 +19,30 @@ A copy of the LGPL-3.0 and the GPL-3.0 it refers to is included in the
 "licenses" folder of the installation.
 
 ------------------------------------------------------------------------------
+pg8000 - Copyright (c) The Contributors
+Licence: BSD-3-Clause  https://github.com/tlocke/pg8000
+
+------------------------------------------------------------------------------
+scramp - Copyright (c) The Contributors
+Licence: MIT-0  https://github.com/tlocke/scramp
+
+------------------------------------------------------------------------------
+PyMySQL - Copyright (c) 2010, 2013 PyMySQL contributors
+Licence: MIT  https://github.com/PyMySQL/PyMySQL
+
+------------------------------------------------------------------------------
+python-tds - Copyright (c) Mikhail Denisenko and contributors
+Licence: MIT  https://github.com/denisenkom/pytds
+
+------------------------------------------------------------------------------
+asn1crypto - Copyright (c) Will Bond
+Licence: MIT  https://github.com/wbond/asn1crypto
+
+------------------------------------------------------------------------------
+python-dateutil - Copyright (c) Gustavo Niemeyer and contributors
+Licence: Apache-2.0 / BSD-3-Clause (dual)  https://github.com/dateutil/dateutil
+
+------------------------------------------------------------------------------
 Polars - Copyright (c) Ritchie Vink and contributors
 Licence: MIT  https://github.com/pola-rs/polars/blob/main/LICENSE
 
