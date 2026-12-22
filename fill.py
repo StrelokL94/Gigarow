@@ -37,6 +37,40 @@ def _match_case(word, like):
     return word.lower()
 
 
+def _steady(seq, t):
+    """Numbers with the same step between them (0.1, 0.2 … and long ids): the values t steps after the last one, exact.
+    None when the steps differ."""
+    if any(isinstance(v, float) and not (v == v and abs(v) < 1e15) for v in seq):
+        return None
+    from decimal import Decimal
+    d = [Decimal(v) if isinstance(v, int) else Decimal(f"{v:.15g}") for v in seq]
+    places = max(0, max(-x.as_tuple().exponent for x in d))
+    if places > 15:
+        return None
+    n = [int(x.scaleb(places)) for x in d]
+    step = n[1] - n[0]
+    if any(b - a != step for a, b in zip(n, n[1:])):
+        return None
+    far = abs(n[-1]) + abs(step) * len(t)
+    if far >= 2 ** 63 or far >= 2 ** 53 and not all(isinstance(v, int) for v in seq):
+        return None
+    out = n[-1] + step * t
+    if all(isinstance(v, int) for v in seq):
+        return out
+    return out.cast(pl.Float64) / pl.repeat(float(10 ** places), len(t), eager=True)     # (by a column: divided exactly)
+
+
+def _by_months(seq):
+    """1 Jan, 1 Feb … or 31 Jan, 28 Feb …: (number of months between them, always the last day), else None."""
+    clock = {v.time() for v in seq} if isinstance(seq[0], _dt.datetime) else {None}
+    months = [v.year * 12 + v.month for v in seq]
+    step = months[1] - months[0]
+    if not step or len(clock) > 1 or any(b - a != step for a, b in zip(months, months[1:])):
+        return None
+    last = all((v + _dt.timedelta(days=1)).day == 1 for v in seq)
+    return (step, last) if last or len({v.day for v in seq}) == 1 else None
+
+
 def series(src: list, m: int, backwards: bool = False) -> pl.Series:
     """The m values that come after `src` (or before it when backwards), as Excel's AutoFill does."""
     h = len(src)
@@ -45,11 +79,15 @@ def series(src: list, m: int, backwards: bool = False) -> pl.Series:
     t = pl.int_range(1, m + 1, eager=True)            # 1..m steps away from the source block
     seq = src[::-1] if backwards else src
     last = seq[-1]
+    one = -1 if backwards else 1                       # the step of a single value: upwards it counts down
     vals = [v for v in seq if v is not None]
 
     if vals and len(vals) == h and all(_is_num(v) for v in seq):
         if h == 1:                                     # one number: Excel copies it
             return pl.select(pl.repeat(last, m)).to_series()
+        exact = _steady(seq, t)
+        if exact is not None:
+            return exact
         n = h
         xs = list(range(n))
         mx, my = sum(xs) / n, sum(seq) / n
@@ -58,10 +96,14 @@ def series(src: list, m: int, backwards: bool = False) -> pl.Series:
         out = a + b * (t + (n - 1))
         if all(isinstance(v, int) for v in seq) and float(b).is_integer() and float(a).is_integer():
             return out.round(0).cast(pl.Int64)
-        return out
+        return out.round_sig_figs(15)
 
     if vals and len(vals) == h and all(isinstance(v, (_dt.date, _dt.datetime)) for v in seq):
-        step = _dt.timedelta(days=1) if h == 1 else seq[1] - seq[0]
+        months = _by_months(seq) if h > 1 else None
+        if months:
+            e = pl.lit(last).dt.offset_by(pl.lit((t * months[0]).cast(pl.String) + "mo"))
+            return pl.select((e.dt.month_end() if months[1] else e).alias("v")).to_series()
+        step = _dt.timedelta(days=one) if h == 1 else seq[1] - seq[0]
         if h > 1 and any(seq[i + 1] - seq[i] != step for i in range(h - 1)):
             step = seq[-1] - seq[-2]
         days = step.total_seconds() / 86400
@@ -75,7 +117,7 @@ def series(src: list, m: int, backwards: bool = False) -> pl.Series:
             low = [x.lower() for x in lst]
             if all(v.lower() in low for v in seq):
                 i0 = low.index(seq[-1].lower())
-                step = 1 if h == 1 else (low.index(seq[1].lower()) - low.index(seq[0].lower())) % len(lst) or 1
+                step = one if h == 1 else (low.index(seq[1].lower()) - low.index(seq[0].lower())) % len(lst) or 1
                 words = [_match_case(lst[(i0 + step * k) % len(lst)], seq[-1]) for k in range(1, min(m, len(lst)) + 1)]
                 return pl.Series(words).gather((t - 1) % len(words))
         ms = [_NUM_SUFFIX.match(v) for v in seq]
@@ -83,8 +125,11 @@ def series(src: list, m: int, backwards: bool = False) -> pl.Series:
             pre, suf = ms[0].group(1), ms[0].group(3)
             nums = [int(mm.group(2)) for mm in ms]
             width = len(ms[-1].group(2)) if ms[-1].group(2).startswith("0") else 0
-            step = 1 if h == 1 else nums[1] - nums[0]
-            body = (nums[-1] + step * t).cast(pl.String)
+            step = one if h == 1 else nums[1] - nums[0]
+            if max(nums) + abs(step) * m >= 2 ** 63:                     # a longer number than the engine can count with
+                body = pl.Series([str(abs(nums[-1] + step * k)) for k in range(1, m + 1)])
+            else:
+                body = (nums[-1] + step * t).abs().cast(pl.String)
             if width:
                 body = body.str.zfill(width)
             return pl.select(pl.lit(pre) + body + pl.lit(suf)).to_series()

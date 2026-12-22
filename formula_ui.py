@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (QCompleter, QComboBox, QDialog, QDialogButtonBox,
                                QListWidget, QListWidgetItem, QVBoxLayout)
 
 import functions as F
+from formula import column_ref
 from i18n import tr
 
 _TOKEN = re.compile(r"([A-Za-zÁÉÍÓÚÑáéíóúñ][A-Za-z0-9_.ÁÉÍÓÚÑáéíóúñ]*)$")
@@ -27,16 +28,16 @@ def close_parens(text: str) -> str:
     """Like Excel: a formula entered with open brackets gets the missing ')' added (=SUM(A1:A5 -> =SUM(A1:A5))."""
     if not isinstance(text, str) or not formula_start(text):
         return text
-    depth, q, br = 0, False, False
+    depth, q, br = 0, False, 0
     for ch in text:
         if ch == '"':
             q = not q
         elif q:
             continue
         elif ch == "[":
-            br = True
+            br += 1
         elif ch == "]":
-            br = False
+            br = max(0, br - 1)
         elif not br and ch == "(":
             depth += 1
         elif not br and ch == ")":
@@ -191,7 +192,7 @@ class FormulaAssist(QObject):
             m = _SHEET_PREFIX.search(s[:ob])
             if m and self.sheet_cols_fn:
                 cols = list(self.sheet_cols_fn((m.group(1) or m.group(2)).replace("''", "'")) or [])
-            return ob, True, [(f"[{c}]", f"[{c}]", "col") for c in _rank(cols, prefix)]
+            return ob, True, [(column_ref(c), column_ref(c), "col") for c in _rank(cols, prefix)]
         m = _TOKEN.search(s)
         if not m:
             return None
@@ -205,7 +206,7 @@ class FormulaAssist(QObject):
             if n.lower().startswith(pl_):
                 out.append((n, n, "func"))
         for c in _rank(self._columns(), prefix, contains=len(prefix) >= 2, limit=14):
-            out.append((f"[{c}]", f"[{c}]", "col"))
+            out.append((column_ref(c), column_ref(c), "col"))
         try:
             sheets = list(self.sheets_fn()) if self.sheets_fn else []
         except Exception:  # noqa: BLE001

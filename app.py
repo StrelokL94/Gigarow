@@ -8,7 +8,9 @@ import os
 import re
 import sys
 import time
+import weakref
 import cellstyle
+from html import escape
 
 import datetime as _dt
 import json
@@ -16,7 +18,7 @@ import logging
 import urllib.request
 
 import polars as pl
-from PySide6.QtCore import (QObject, QPoint, QRunnable, QSettings, QSize, Qt,
+from PySide6.QtCore import (QObject, QPoint, QRunnable, QSize, Qt,
                             QThread, QThreadPool, QTimer, QUrl, Signal)
 from PySide6.QtGui import QAction, QColor, QCursor, QDesktopServices, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QStackedWidget,
@@ -27,9 +29,9 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QSta
                                QTableWidget, QTabWidget, QTextEdit, QToolButton,
                                QVBoxLayout, QWidget, QWidgetAction)
 
-from engine import (AGG_FUNCS, JOIN_HOWS, ROWS_COL, TYPE_CHOICES, Document, LoadOptions, fmt_value,
+from engine import (AGG_FUNCS, JOIN_HOWS, ROWS_COL, TYPE_CHOICES, Document, LoadOptions, exact_text, fmt_value,
                     is_numeric, peek_columns)
-from formula import FUNCTION_HELP, FormulaError, col_letter, letters_to_index
+from formula import FUNCTION_HELP, FormulaError, col_letter, column_ref, letters_to_index, to_float
 from i18n import ct, tr, untr
 import bigtools
 import fill
@@ -38,7 +40,7 @@ from formula_ui import FormulaAssist, InsertFunctionDialog, as_entry, close_pare
 from grid import GridView
 from ui_kit import THEME, Ribbon, ZoomControl
 from ui_kit import icon as ui_icon
-from version import APP_ID, APP_NAME, UPDATE_URL, VERSION, WEBSITE, newer
+from version import APP_NAME, UPDATE_URL, VERSION, WEBSITE, newer, settings
 
 log = logging.getLogger(APP_NAME)
 
@@ -69,6 +71,15 @@ class _Signals(QObject):
     fail = Signal(str)
 
 
+def error_text(e) -> str:
+    """An error as it is shown: without the technical name where the message was written for people."""
+    if len(e.args) == 2 and all(isinstance(a, str) for a in e.args) and re.fullmatch(r"[0-9A-Z]{5}", e.args[0]):
+        # ODBC: ('08001', '[08001] [Microsoft][ODBC Driver 17]Login timeout expired (0) (SQLDriverConnect)')
+        return re.sub(r"\s*\(\d+\) \(SQL\w+\)|^(\s*\[[^\]]*\])+", "", e.args[1].split("; [")[0]).strip()[:1500]
+    msg = str(e).strip().split("\n\nThis error occurred")[0][:1500]
+    return msg if msg and isinstance(e, (ValueError, OSError, RuntimeError)) else f"{type(e).__name__}: {msg}"
+
+
 class _Job(QRunnable):
     def __init__(self, fn):
         super().__init__()
@@ -83,9 +94,8 @@ class _Job(QRunnable):
         except MemoryError:
             self._emit(self.sig.fail, "Not enough memory (RAM) for this operation.")
         except Exception as e:  # noqa: BLE001
-            msg = str(e).strip().split("\n\nThis error occurred")[0]
             log.exception("task failed")
-            self._emit(self.sig.fail, f"{type(e).__name__}: {msg[:1500]}")
+            self._emit(self.sig.fail, error_text(e))
         else:
             self._emit(self.sig.done, res)
 
@@ -236,7 +246,7 @@ class FormulaDialog(QDialog):
         self.cols = QComboBox()
         self.cols.addItems([f"{col_letter(i)}  –  {c}" for i, c in enumerate(doc.columns)])
         ins = QPushButton("Insert column ↓")
-        ins.clicked.connect(lambda: self.formula.insert(f"[{doc.columns[self.cols.currentIndex()]}]"))
+        ins.clicked.connect(lambda: self.formula.insert(column_ref(doc.columns[self.cols.currentIndex()])))
         prev = QPushButton("Preview")
         prev.clicked.connect(self.preview)
         row.addWidget(QLabel("Columns:"))
@@ -311,13 +321,13 @@ class FilterDialog(QDialog):
         lay.addWidget(_buttons(self, "Apply filter"))
 
     def condition(self):
-        c = f"[{ct(self.col)}]"
+        c = column_ref(ct(self.col))
         op = ct(self.op)
         v = self.val.text()
         numeric = is_numeric(self.doc.schema[ct(self.col)])
         try:
-            float(v.replace(",", "."))
-            lit = v.replace(",", ".") if numeric else '"' + v.replace('"', '""') + '"'
+            x = to_float(v)
+            lit = exact_text(x) if numeric else '"' + v.replace('"', '""') + '"'
         except ValueError:
             lit = '"' + v.replace('"', '""') + '"'
         q = '"' + v.replace('"', '""') + '"'
@@ -532,10 +542,12 @@ class FindDialog(QDialog):
         sheet = self.main.sheet()
         if not sheet or not self.find.text():
             return
+        filtered = bool(sheet.doc.filter_text)              # rows hidden by a filter are not changed, like in Excel
         args = (self.find.text(), self.repl.text(), self._cols(sheet), self.case.isChecked(), self.whole.isChecked())
+        args += (True,) if filtered else ()
 
         def done(n):
-            self.status.setText(tr(f"Replaced in {n:,} cells."))
+            self.status.setText(tr(f"Replaced in {n:,} cells.") + (" " + tr("(only the rows the filter shows)") if filtered else ""))
             self.main.after_change(sheet)
         self.main.run_task("Replacing…", lambda: sheet.doc.replace_all(*args), done)
 
@@ -747,11 +759,20 @@ class SettingsDialog(QDialog):
         self.cache_info = QLabel()
         clear = QPushButton("Delete cached copies")
         clear.clicked.connect(self.clear_cache)
+        self.decimal = QComboBox()
+        self.decimal.addItems(["As on this computer", "Point (1,234 is 1234)", "Comma (1,234 is 1.234)"])
+        self.decimal.setCurrentIndex({".": 1, ",": 2}.get(st.value("decimal_sign", "") or "", 0))
         self.updates = QCheckBox("Check for updates once a day")
         self.updates.setChecked(st.value("check_updates", "true") != "false")
         form.addRow("Theme:", self.theme)
         form.addRow("CPU threads:", self.threads)
         form.addRow("Large-file mode:", self.large)
+        form.addRow("Decimal sign in typed numbers:", self.decimal)
+        self.dates = QComboBox()
+        self.dates.addItems(["As on this computer", "Day first (1 February)", "Month first (2 January)"])
+        self.dates.setCurrentIndex({"dmy": 1, "mdy": 2}.get(st.value("date_order", "") or "", 0))
+        self.dates.setToolTip(tr("Used when the values of a column do not tell it themselves: 13/02/2024 can only be a day first."))
+        form.addRow("Dates like 01/02/2024 are read:", self.dates)
         form.addRow("Cache folder:", h)
         row = QHBoxLayout()
         row.addWidget(self.cache_info, 1)
@@ -770,23 +791,25 @@ class SettingsDialog(QDialog):
     def update_cache_info(self):
         from largefile import cache_dir, free_disk_gb
         total = 0
-        for f in os.listdir(cache_dir()):
-            try:
-                total += os.path.getsize(os.path.join(cache_dir(), f))
-            except OSError:
-                pass
+        for folder, _, files in os.walk(cache_dir()):
+            for f in files:
+                try:
+                    total += os.path.getsize(os.path.join(folder, f))
+                except OSError:
+                    pass
         self.cache_info.setText(f"Cached copies: {total / 1e9:.2f} GB · free disk: {free_disk_gb():.0f} GB")
 
     def clear_cache(self):
-        from largefile import _remove, cache_dir
-        in_use = set()
+        from largefile import _remove, cache_dir, other_instances
+        if other_instances():                       # its files are in the same folder
+            return QMessageBox.information(self, APP_NAME, tr("Close the other Gigarow windows first."))
+        in_use = {os.path.join(cache_dir(), "recovery")}
         for i in range(self.main.tabs.count()):
-            d = self.main.tabs.widget(i).doc
-            if d.large:
-                in_use.update({d.src_cache, d.src_cache + ".json", d.cache, d.view_path or ""})
+            in_use |= self.main.tabs.widget(i).doc.files_in_use()
+        in_use = {os.path.normcase(os.path.abspath(p)) for p in in_use}
         for f in os.listdir(cache_dir()):
             p = os.path.join(cache_dir(), f)
-            if p not in in_use and not any(p.startswith(u) for u in in_use if u):
+            if os.path.normcase(os.path.abspath(p)) not in in_use:
                 _remove(p)
         self.update_cache_info()
 
@@ -796,6 +819,16 @@ class SettingsDialog(QDialog):
         st.setValue("threads", self.threads.currentIndex())
         st.setValue("large_threshold_gb", [0, 1, 2, 5][self.large.currentIndex()])
         st.setValue("cache_dir", self.cache.text().strip())
+        sign = ["", ".", ","][self.decimal.currentIndex()]
+        st.setValue("decimal_sign", sign)
+        import formula
+        from PySide6.QtCore import QLocale
+        formula.DECIMAL_COMMA = (sign or QLocale.system().decimalPoint()) != "."
+        order = ["", "dmy", "mdy"][self.dates.currentIndex()]
+        st.setValue("date_order", order)
+        short = QLocale.system().dateFormat(QLocale.ShortFormat)
+        formula.DAY_FIRST = (order or ("mdy" if -1 < short.find("M") < short.find("d") and not short.startswith("y")
+                                       else "dmy")) == "dmy"
         st.setValue("check_updates", "true" if self.updates.isChecked() else "false")
         apply_theme(QApplication.instance(), st.value("theme"))
         super().accept()
@@ -903,7 +936,7 @@ class MainWindow(QMainWindow):
         self.find_dlg = None
         self.clipboard_note = ""
         self._clip = None
-        self.settings = QSettings(APP_ID, APP_ID)
+        self.settings = settings()
         self.zoom = float(self.settings.value("zoom", 1.0) or 1.0)
         self.autofilter = self.settings.value("autofilter", "true") != "false"
         self.summary_row = self.settings.value("summary_row", "false") == "true"
@@ -1073,7 +1106,12 @@ class MainWindow(QMainWindow):
         import formula as _formula
         _formula.SHEET_LOOKUP = self.find_sheet_doc
         _formula.SHEET_NAMES = lambda: [self.tabs.widget(i).doc.title for i in range(self.tabs.count())]
+        import sheetlinks
+        sheetlinks.OPEN = lambda: [self.tabs.widget(i).doc for i in range(self.tabs.count())]
         self._xsheet_tokens = {}
+        self._xsheet_undone = []                      # sheets that show older results after an undo
+        self._xsheet_changed = weakref.WeakSet()      # sheets that were changed since they were opened
+        self._follow_later = []
         self._xsheet_timer = QTimer(self)
         self._xsheet_timer.setInterval(1200)
         self._xsheet_timer.timeout.connect(self._check_cross_sheet)
@@ -1721,6 +1759,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.steps_panel.sync)
         if not sheet:
             return
+        self.follow_moves()
         sheet.full_refresh()
         self.update_tab_title(sheet)
         self.on_current_changed()
@@ -1740,6 +1779,7 @@ class MainWindow(QMainWindow):
         name = (name or "").strip()
         if ok and name:
             sh.doc.title = name
+            self.follow_moves()                       # formulas that name the sheet use the new name
             self.update_tab_title(sh)
             if self.sheet() is sh:
                 self.update_status()
@@ -1770,6 +1810,8 @@ class MainWindow(QMainWindow):
 
     def add_doc(self, doc):
         sheet = SheetWidget(self, doc)
+        doc.linked_title = doc.title
+        self._xsheet_tokens[id(doc)] = self._xsheet_token(doc)
         i = self.tabs.addTab(sheet, doc.title)
         self._show_welcome_if_empty()
         self.tabs.setCurrentIndex(i)
@@ -1838,7 +1880,7 @@ class MainWindow(QMainWindow):
             txt += f"   ·  {tr('filter:')} {d.filter_text}"
         if d.large:
             txt += f"   ·  {tr('Large-file mode (data on disk)')}"
-            if d.formulas and (d.overlay or getattr(d, "stale_formulas", False)):
+            if (d.formulas or d.regions) and (d.overlay or getattr(d, "stale_formulas", False)):
                 txt += f"  –  {tr('press F9 to recalculate formulas')}"
         elif d.overlay:
             txt += f"   ·  {len(d.overlay):,} {tr('pending edits')}"
@@ -2136,7 +2178,7 @@ class MainWindow(QMainWindow):
             return
         nums, count = [], 0
         for r0, c0, r1, c1 in blocks:
-            rows, _, _ = s.doc.get_block(r0, r1 - r0 + 1)
+            rows, _, _ = s.doc.get_block(r0, r1 - r0 + 1, exact_text)
             for row in rows:
                 for v in row[c0:c1 + 1]:
                     if v != "":
@@ -2208,11 +2250,13 @@ class MainWindow(QMainWindow):
     def _big(self, s, cells):
         return s.doc.large or cells > 200_000
 
-    def _fill_task(self, label, s, fn, select=None, force_task=False):
+    def _fill_task(self, label, s, fn, select=None, force_task=False, then=None):
         def done(_res):
             self.after_change(s)
             if select is not None:
                 s.grid.select_block(select)
+            if then:
+                then()
         if force_task or self._big(s, (select[2] - select[0] + 1) * (select[3] - select[1] + 1) if select else 0):
             self.run_task(label, fn, done, background=s.doc)
         else:
@@ -2251,20 +2295,16 @@ class MainWindow(QMainWindow):
         s = self.sheet()
         if not s or not s.doc.n_rows:
             return
-        r0, c0, r1, c1 = s.block()
-        n = (r1 - r0 + 1) * (c1 - c0 + 1)
-        extra = [b for b, m in getattr(s.grid, "extra", []) if m == "cells"]
-        if extra and n + sum((b[2] - b[0] + 1) * (b[3] - b[1] + 1) for b in extra) <= 5000:
+        block = s.block()
+        blocks = [b for b, _m in getattr(s.grid, "extra", [])] + [block]     # (more of them: Ctrl+click)
+        if sum((b[2] - b[0] + 1) * (b[3] - b[1] + 1) for b in blocks) <= 5000:
             cols = s.doc.columns
-            items = [(p, cols[c], "") for (a0, b0, a1, b1) in extra + [(r0, c0, r1, c1)]
-                     for p in range(a0, a1 + 1) for c in range(b0, b1 + 1)]
-            self.edit_cells(s, items)
-        elif n <= 5000:
-            cols = s.doc.columns
-            items = [(p, cols[c], "") for p in range(r0, r1 + 1) for c in range(c0, c1 + 1)]
+            items = [(p, cols[c], "") for (a0, b0, a1, b1) in blocks for p in range(a0, a1 + 1)
+                     for c in range(b0, b1 + 1)]
             self.edit_cells(s, items)
         else:
-            self._fill_task("Clearing…", s, lambda: fill.clear_block(s.doc, (r0, c0, r1, c1)), (r0, c0, r1, c1))
+            self._fill_task("Clearing…", s, lambda: s.doc.one_step(
+                lambda: [fill.clear_block(s.doc, b) for b in blocks]), block)
 
     def do_fill(self, src, dst):
         """Fill handle / Ctrl+D / Ctrl+R: copy formulas with relative references, continue series."""
@@ -2469,7 +2509,11 @@ class MainWindow(QMainWindow):
 
     def unhide_all_rows(self):
         s = self.sheet()
-        if s and getattr(s.doc, "hidden_rows", None):
+        if not s:
+            return
+        import autofilter
+        autofilter.filters_of(s.doc)                 # (a sheet from a project file: finds its hidden rows)
+        if s.doc.hidden_rows:
             self._set_hidden_rows(s, set())
 
     def flash_fill(self):
@@ -2523,7 +2567,7 @@ class MainWindow(QMainWindow):
 
     def _block_cells(self, s, blk, with_formulas=True):
         r0, c0, r1, c1 = blk
-        rows, rids, _ = s.doc.get_block(r0, r1 - r0 + 1)
+        rows, rids, _ = s.doc.get_block(r0, r1 - r0 + 1, exact_text)
         doc = s.doc
         regions_cols = {r["col"] for r in getattr(doc, "regions", [])}
         out = []
@@ -2573,7 +2617,7 @@ class MainWindow(QMainWindow):
         def build():
             parts = []
             for a in range(r0, r1 + 1, 50_000):
-                rows, _rids, _ = doc.get_block(a, min(50_000, r1 - a + 1))
+                rows, _rids, _ = doc.get_block(a, min(50_000, r1 - a + 1), exact_text)
                 parts.append("\n".join("\t".join(q(v) for v in row[c0:c1 + 1]) for row in rows))
             return "\n".join(parts)
         self.run_task(f"Copying {h * w:,} cells…", build, lambda text: finish(text, None))
@@ -2595,8 +2639,14 @@ class MainWindow(QMainWindow):
         top, left = cur
         r0, c0, r1, c1 = s.block()
         rows = None
+        away = clip["sheet"] if clip and clip["cut"] and clip["sheet"] is not s and \
+            self.tabs.indexOf(clip["sheet"]) >= 0 else None        # cut on another sheet: its cells are emptied afterwards
+        if away and (self.busy_with(away.doc) or getattr(away, "loading", False)):
+            return self.statusBar().showMessage(tr("The sheet with the cut cells is still calculating – paste again in a moment."),
+                                                5000)
         if clip and clip["cells"] is not None:
-            cells = [[(v, None if values_only else f, rid, c) for v, f, rid, c in line] for line in clip["cells"]]
+            had_formulas = away and any(f for line in clip["cells"] for _v, f, *_r in line)
+            cells = [[(v, None if values_only or away else f, rid, c) for v, f, rid, c in line] for line in clip["cells"]]
         else:
             rows = _parse_clipboard(text)
             has_formula = (not values_only and "=" in text
@@ -2627,7 +2677,41 @@ class MainWindow(QMainWindow):
                                           [[v for v, *_r in line] for line in cells], left)
         if msg:
             return self.error(msg)
-        if cells is None:                      # plain values (the common case: copied from Excel)
+        if away:
+            def move_here():
+                fill.ensure_size(doc, top + h, left + w)
+                if cells is None:
+                    return fill.paste_plain(doc, rows, top, left)
+                return fill.paste_cells(doc, cells, top, left)
+
+            def moved():
+                src = clip["block"]
+                if self.tabs.indexOf(away) >= 0 and src[2] < away.doc.n_rows and src[3] < away.doc.n_cols:
+                    fill.clear_block(away.doc, src)
+                    self.after_change(away)
+                    away.grid.copy_block = None
+                self._clip = None
+                QApplication.clipboard().clear()
+                if clip["cells"] is not None and had_formulas:
+                    self.statusBar().showMessage(tr("Moved. Formulas were replaced by their results, because they belong to "
+                                                    "the other sheet."), 8000)
+            self._fill_task("Pasting…", s, lambda: doc.one_step(move_here), (top, left, end_r, end_c),
+                            force_task=h * w > 200_000, then=moved)
+            return
+        if clip and clip["cut"] and clip["sheet"] is s:
+            src = clip["block"]
+            if src != (top, left, top + h - 1, left + w - 1):
+                def move():
+                    # empty the old place first: the two blocks can overlap
+                    fill.clear_block(doc, src)
+                    fill.ensure_size(doc, top + h, left + w)
+                    if cells is None:
+                        return fill.paste_plain(doc, rows, top, left)
+                    # moved formulas keep their references, like in Excel (copied ones are adjusted)
+                    return fill.paste_cells(doc, [[(v, f, None, None) for v, f, *_r in ln] for ln in cells], top, left)
+                self._fill_task("Pasting…", s, lambda: doc.one_step(move), (top, left, end_r, end_c),
+                                force_task=h * w > 200_000)
+        elif cells is None:                    # plain values (the common case: copied from Excel)
             if h * w <= 5000:
                 try:
                     fill.ensure_size(doc, top + h, left + w)
@@ -2661,10 +2745,6 @@ class MainWindow(QMainWindow):
             else:
                 self._fill_task("Pasting…", s, job, (top, left, end_r, end_c), force_task=len(cells) * w > 200_000)
         if clip and clip["cut"] and clip["sheet"] is s:
-            src = clip["block"]
-            if src != (top, left, top + h - 1, left + w - 1):
-                fill.clear_block(s.doc, src)
-                self.after_change(s)
             self._clip = None
             QApplication.clipboard().clear()
         s.grid.copy_block = None if (clip and clip["cut"]) else s.grid.copy_block
@@ -2748,34 +2828,126 @@ class MainWindow(QMainWindow):
         s.doc.col_formats = dict(s.grid.formats)
         s.grid.viewport().update()
 
-    _SHEET_REF = re.compile(r"(?:'([^']+)'|([A-Za-z_\u00C0-\u024F][\w.\u00C0-\u024F]*))!")
+    def follow_moves(self):
+        """Formulas on other sheets follow the rows and columns that were inserted, deleted, moved or renamed on a sheet
+        (and its name), like in Excel. See sheetlinks.py."""
+        import analysis
+        import sheetlinks
+        busy = self._busy_doc if self._busy else None         # a sheet that calculates in the background: its turn is later
+        if self._busy and busy is None:
+            return                                            # when the calculation is finished (_check_cross_sheet)
+        docs = [self.tabs.widget(i).doc for i in range(self.tabs.count())]
+
+        def is_gone(name):
+            try:
+                return self.find_sheet_doc(name) is None
+            except FormulaError:
+                return False
+        jobs, self._follow_later = self._follow_later, []     # (sheet, its source, names it had, changes), oldest first
+        for src in docs:
+            if src is busy:
+                continue
+            todo = sheetlinks.take(src)
+            old, src.linked_title = getattr(src, "linked_title", src.title), src.title
+            names = set()
+            if old != src.title:
+                was = {n.lower() for n in src._own_names(old)} | {analysis.table_name(old, set())}
+                names = {n for d in docs if d is not busy for n in sheetlinks.sheet_names(d)}
+                names = {n for n in names if n.strip().lower() in was and is_gone(n)} if busy is None else \
+                    {n for n in was if is_gone(n)}
+            if todo or names:
+                jobs += [(d, src, names, todo) for d in docs]
+        touched, alone = [], []
+        for job in jobs:
+            d, src, names, todo = job
+            if d is busy:
+                self._follow_later.append(job)
+                continue
+            if not any(d is x for x in docs):                 # closed meanwhile
+                continue
+            changed = bool(names) and sheetlinks.rename_sheet(d, names, src.title)
+            if todo and d is not src:
+                more, cols = sheetlinks.follow(d, src, todo)
+                changed = changed or more
+                alone += [f"{d.title}: {c}" for c in cols]
+            if changed and not any(d is x for x in touched):
+                touched.append(d)
+        for i in range(self.tabs.count()):
+            sh = self.tabs.widget(i)
+            if any(sh.doc is d for d in touched):
+                sh.doc.dirty = True
+                self.update_tab_title(sh)
+        if alone:
+            self.statusBar().showMessage(tr("Rows were deleted in many places; these formulas keep reading row by row: ")
+                                         + ", ".join(dict.fromkeys(alone)), 15000)
+
+    @staticmethod
+    def _xsheet_token(d):
+        return (getattr(d, "version", 0), len(getattr(d, "undo_stack", ())), len(getattr(d, "redo_stack", ())),
+                len(getattr(d, "overlay", {}) or {}))
 
     def _check_cross_sheet(self):
-        """When a sheet changes, formula columns on OTHER sheets that read from it are recalculated (like Excel)."""
+        """When a sheet changes, formulas on OTHER sheets that read from it are recalculated (like Excel), and then those
+        that read from these. Large files show "press F9" instead: it can take a while."""
         if getattr(self, "_busy", False) or not self.tabs.count():
             return
+        import sheetlinks
+        self.follow_moves()
         sheets = [self.tabs.widget(i) for i in range(self.tabs.count())]
         changed = []
         for sh in sheets:
             d = sh.doc
-            tok = (getattr(d, "version", 0), len(getattr(d, "undo_stack", ())), len(getattr(d, "redo_stack", ())),
-                   len(getattr(d, "overlay", {}) or {}))
+            tok = self._xsheet_token(d)
             old = self._xsheet_tokens.get(id(d))
             self._xsheet_tokens[id(d)] = tok
             if old is not None and old != tok:
                 changed.append(d)
-        if not changed:
+        self._xsheet_changed.update(changed)
+        undone, self._xsheet_undone = self._xsheet_undone, []
+        if not changed and not undone:
             return
+        reads = {}                                        # sheet -> the other sheets its formulas read
         for sh in sheets:
-            d2 = sh.doc
-            texts = list((getattr(d2, "formulas", None) or {}).values())
-            texts += [r.get("text", "") for r in (getattr(d2, "regions", None) or [])]
-            if not texts:
-                continue
-            names = {m.group(1) or m.group(2) for t in texts for m in self._SHEET_REF.finditer(t or "")}
-            used = {self.find_sheet_doc(n) for n in names}
-            if any(c in used and c is not d2 for c in changed):
-                self.run_task(tr("Updating formulas…"), d2.recalc, lambda _r, sh=sh: self.after_change(sh))
+            if sh.doc.formulas or sh.doc.regions:
+                reads[sh] = [d for d in map(self.find_sheet_doc, sheetlinks.sheet_names(sh.doc)) if d is not sh.doc]
+        need = [sh for sh in reads if any(sh.doc is d for d in undone) and any(d in self._xsheet_changed for d in reads[sh])]
+        news = changed + [sh.doc for sh in need]
+        while news:
+            more = [sh for sh in reads if sh not in need and any(d is c for d in reads[sh] for c in news)]
+            need += more
+            news = [sh.doc for sh in more]
+        for sh in need:
+            if sh.doc.large:
+                sh.doc.stale_formulas = True
+        self.update_status()
+        order, seen = [], set()
+
+        def put(sh):                                      # first the sheets it reads, then the sheet itself
+            if sh in seen:
+                return
+            seen.add(sh)
+            for other in need:
+                if any(other.doc is d for d in reads[sh]):
+                    put(other)
+            if not sh.doc.large:
+                order.append(sh)
+        for sh in need:
+            put(sh)
+        if not order:
+            return
+
+        def work():
+            import lookupindex
+            for sh in order:
+                sh.doc.recalc()
+                sh.doc.data_stamp = lookupindex.new_stamp()
+
+        def done(_r):
+            for sh in order:
+                sh.full_refresh()
+                self.update_tab_title(sh)
+            self.after_change()
+        self.run_task(tr("Updating formulas…"), work, done)
 
     def find_sheet_doc(self, name):
         """'Sheet name'!A:A in a formula: the open sheet with that tab name (with or without extension; for
@@ -2921,7 +3093,7 @@ class MainWindow(QMainWindow):
             return
         from autofilter import filters_of
         cf = dict(filters_of(s.doc))
-        cf["__other__"] = {"kind": "custom", "cond": "ISDUPLICATE(" + ", ".join(f"[{c}]" for c in cols) + ")",
+        cf["__other__"] = {"kind": "custom", "cond": "ISDUPLICATE(" + ", ".join(column_ref(c) for c in cols) + ")",
                            "label": "Duplicates"}
         self.apply_col_filters(s, cf)
 
@@ -3303,11 +3475,13 @@ class MainWindow(QMainWindow):
     def undo(self):
         s = self.sheet()
         if s and s.doc.undo():
+            self._xsheet_undone.append(s.doc)         # its values from other sheets may be older than those sheets
             self.after_change(s)
 
     def redo(self):
         s = self.sheet()
         if s and s.doc.redo():
+            self._xsheet_undone.append(s.doc)
             self.after_change(s)
 
     # ---- file
@@ -3343,6 +3517,8 @@ class MainWindow(QMainWindow):
                 if choice is None:
                     return
                 if choice:
+                    failed = []
+
                     def read_tables():
                         out = []
                         for t in tables:
@@ -3350,12 +3526,15 @@ class MainWindow(QMainWindow):
                                 out.append((t, xltables.read_table(path, t)))
                             except Exception:  # noqa: BLE001
                                 log.exception("table %s", t.get("name"))
+                                failed.append(str(t.get("name")))
                         return out
 
                     def tables_opened(items):
                         items = [(t, df) for t, df in items if df.width > 0]
                         if not items:
                             return self.error("The tables of this workbook could not be read.")
+                        if failed:
+                            self.error("These tables could not be read and were left out:\n\n" + "\n".join(failed))
                         for t, df in items:
                             doc = Document(df, title=self._unique_title(str(t["name"])))
                             doc.path = None
@@ -3412,7 +3591,6 @@ class MainWindow(QMainWindow):
                 doc.query = {"kind": "csv", "path": path, "opts": dataclasses.asdict(opts) if opts else {}}
             secs = time.time() - t_open
             if size > 0.02:
-                import largefile
                 how = tr("large-file mode") if large else tr("in memory")
                 msg = tr(f"Opened {os.path.basename(path)} ({size:.1f} GB) in {secs:.0f} s – {how}")
                 log.info(msg)
@@ -3602,7 +3780,8 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(tr(f"Project saved: {n} sheet(s) in {os.path.basename(path)}"), 8000)
         self.run_task(f"Saving {os.path.basename(path)}…", lambda: project.save(path, items, light=self.settings.value("project_light", "false") == "true"), done)
 
-    def open_project(self, path, then=None):
+    def open_project(self, path, then=None, remember=True, finally_=None):
+        """then: called when it is open; finally_: called afterwards, also when it could not be opened."""
         import project
 
         def opened(items):
@@ -3611,9 +3790,14 @@ class MainWindow(QMainWindow):
                 self.apply_sheet_state(sh, state)
                 if getattr(doc, "load_note", None) and getattr(doc, "query", None):
                     QMessageBox.information(self, APP_NAME, doc.load_note)
-            self._add_recent(path)
+            if remember:
+                self._add_recent(path)
             if then:
                 then()
+            if finally_:
+                finally_()
+        if finally_:
+            self._on_fail = finally_
         self.run_task(f"Opening {os.path.basename(path)}…", lambda: project.load(path), opened)
 
     def apply_sheet_state(self, sh, state):
@@ -3664,6 +3848,7 @@ class MainWindow(QMainWindow):
                 return
             project.save(target, [(sh.doc, project.sheet_state(sh)) for sh in dirty])
             self._autosaved = key
+            self._forget_recovered()
             log.info("autosaved %d sheet(s)", len(dirty))
         except Exception:  # noqa: BLE001
             log.exception("autosave")
@@ -3675,27 +3860,42 @@ class MainWindow(QMainWindow):
         import project
         d = project.recovery_dir()
         lock = os.path.join(d, "running.lock")
+        # (the files of another window that is still open are not leftovers)
+        from largefile import other_instances
         files = sorted(glob.glob(os.path.join(d, "autosave-*.gigarow")), key=os.path.getmtime)
-        others_running = False
-        if os.path.exists(lock):
-            try:
-                pid = int(open(lock).read().strip() or 0)
-                import psutil
-                others_running = pid != os.getpid() and psutil.pid_exists(pid)
-            except Exception:  # noqa: BLE001
-                others_running = False
-        if files and not others_running:
+        if files:
+            alive = {str(p) for p in other_instances()}
+            files = [f for f in files if os.path.basename(f)[len("autosave-"):-len(".gigarow")] not in alive]
+        if files:
             if QMessageBox.question(self, APP_NAME, tr("Gigarow was not closed normally last time. Restore the "
                                                        "unsaved sheets?")) == QMessageBox.Yes:
-                for f in files:
-                    self.open_project(f, then=lambda: [setattr(self.tabs.widget(i).doc, "dirty", True) or
-                                                       setattr(self.tabs.widget(i).doc, "project_path", None)
-                                                       for i in range(self.tabs.count())])
+                self._restore_files(files)
             else:
                 for f in files:
                     _rm_quiet(f)
         with open(lock, "w") as fh:
             fh.write(str(os.getpid()))
+
+    def _restore_files(self, files):
+        """Open the recovery files one after the other. A file is kept until its sheets are saved again or closed;
+        one that cannot be opened stays where it is."""
+        if not files:
+            return
+        first, rest = files[0], files[1:]
+        have = {id(self.tabs.widget(i)) for i in range(self.tabs.count())}
+
+        def opened():
+            for i in range(self.tabs.count()):
+                sh = self.tabs.widget(i)
+                if id(sh) not in have:
+                    sh.doc.dirty, sh.doc.project_path = True, None
+            self._recovered = [*getattr(self, "_recovered", ()), first]
+        self.open_project(first, then=opened, remember=False, finally_=lambda: self._restore_files(rest))
+
+    def _forget_recovered(self):
+        for f in getattr(self, "_recovered", ()):
+            _rm_quiet(f)
+        self._recovered = []
 
     def _recovery_clean_exit(self):
         import glob
@@ -3703,6 +3903,7 @@ class MainWindow(QMainWindow):
         d = project.recovery_dir()
         for f in glob.glob(os.path.join(d, f"autosave-{os.getpid()}.gigarow")) + [os.path.join(d, "running.lock")]:
             _rm_quiet(f)
+        self._forget_recovered()
 
     def _save(self, s, path, view_only, sep=None, bom=False):
         log.info("save %s (view_only=%s)", path, view_only)
@@ -3711,11 +3912,17 @@ class MainWindow(QMainWindow):
             self.update_tab_title(s)
             self.update_status()
             self.statusBar().showMessage(f"Saved {n:,} rows to {path}", 8000)
+            self._show_save_note(s.doc, path)
         if path.lower().endswith(".xlsx"):          # column widths, hidden columns and frozen panes go into the workbook
             g = s.grid
             s.doc.xlsx_view = {"hidden": set(g.hidden), "colw": dict(g.colw), "frozen": (g.frozen_rows, g.frozen_cols)}
         self.run_task(f"Saving {os.path.basename(path)}…", lambda: s.doc.save(path, view_only, sep, bom), done,
                       watch=[path + ".tmp-gigarow", path + ".tmp-gigarow.body"])
+
+    def _show_save_note(self, doc, path):
+        note = getattr(doc, "save_note", "")
+        if note and path.lower().endswith(".xlsx"):
+            QMessageBox.information(self, APP_NAME, note)
 
     def export_workbook(self):
         """All open sheets into one Excel workbook (one worksheet each)."""
@@ -3747,8 +3954,11 @@ class MainWindow(QMainWindow):
                 return first.save(path, False, None, False)
             finally:
                 first.xlsx_extra = first.xlsx_sheet_name = None
-        self.run_task(f"Saving {os.path.basename(path)}…", work,
-                      lambda n: self.statusBar().showMessage(f"Saved {len(docs)} sheets to {path}", 8000))
+
+        def done(_n):
+            self.statusBar().showMessage(f"Saved {len(docs)} sheets to {path}", 8000)
+            self._show_save_note(first, path)
+        self.run_task(f"Saving {os.path.basename(path)}…", work, done)
 
     def close_tab(self, i):
         w = self.tabs.widget(i)
@@ -3905,15 +4115,11 @@ class MainWindow(QMainWindow):
         from autofilter import compose
         doc = sheet.doc
         text = compose(cf, doc.columns)
-        old = (doc.col_filters, doc.filter_text) if hasattr(doc, "col_filters") else ({}, doc.filter_text)
 
         def run():
-            doc.col_filters = cf
-            try:
-                return doc.set_filter(text)
-            except Exception:
-                doc.col_filters = old[0]
-                raise
+            out = doc.set_filter(text)
+            doc.col_filters = cf               # after it, so that the undo step keeps the filters from before
+            return out
         self._doc_task("Filtering…", run, lambda *_: self._after_filter(sheet))
 
     def _after_filter(self, sheet):
@@ -4037,10 +4243,10 @@ class MainWindow(QMainWindow):
             lay = QVBoxLayout(dlg)
             t = QTextEdit()
             t.setReadOnly(True)
-            html = f"<h3>{col}</h3><p>{tr('Type:')} {s.doc.schema[col]}</p><table cellpadding=3>"
-            html += "".join(f"<tr><td><b>{tr(k)}</b></td><td align=right>{fmt_value(v)}</td></tr>" for k, v in stats.items())
+            html = f"<h3>{escape(str(col))}</h3><p>{tr('Type:')} {s.doc.schema[col]}</p><table cellpadding=3>"
+            html += "".join(f"<tr><td><b>{tr(k)}</b></td><td align=right>{escape(fmt_value(v))}</td></tr>" for k, v in stats.items())
             html += f"</table><h4>{tr('Most frequent values')}</h4><table cellpadding=3>"
-            html += "".join(f"<tr><td>{fmt_value(r[0]) or tr('(empty)')}</td><td align=right>{r[1]:,}</td></tr>"
+            html += "".join(f"<tr><td>{escape(fmt_value(r[0])) or tr('(empty)')}</td><td align=right>{r[1]:,}</td></tr>"
                             for r in top.iter_rows())
             t.setHtml(html + "</table>")
             lay.addWidget(t)
@@ -4162,8 +4368,6 @@ class MainWindow(QMainWindow):
         def then(at):
             if s.doc.view_idx is None:
                 s.goto(at, cur[1] if cur else 0)
-                if s.doc.large:
-                    self.statusBar().showMessage("Row added at the end (large-file mode).", 6000)
             else:
                 self.statusBar().showMessage("Row added at the end (sorting/filter is active).", 6000)
         self._doc_task("Inserting row…" if count == 1 else f"Inserting {count:,} rows…",
@@ -4470,11 +4674,13 @@ def main(app=None, splash=None):
         QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
         app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
-    st = QSettings(APP_ID, APP_ID)
+    st = settings()
     apply_theme(app, st.value("theme", "light"))
     if "--selftest" in sys.argv:
         os.environ["GR_NO_RECOVERY"] = "1"
         sys.exit(_selftest(app))
+    from largefile import prune_cache
+    prune_cache()
     w = MainWindow()
     if st.value("maximized", "true") != "false":
         w.showMaximized()

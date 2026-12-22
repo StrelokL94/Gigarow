@@ -160,8 +160,9 @@ def read_table(path: str, t: dict):
     else:
         opts["header_row"] = None
         opts["skip_rows"] = r0 - 1
-    df = pl.read_excel(path, sheet_name=t["sheet"], engine="calamine", infer_schema_length=10000,
+    df = pl.read_excel(path, sheet_name=t["sheet"], engine="calamine", infer_schema_length=None,
                        raise_if_empty=False, read_options=opts)
     if t.get("columns") and len(t["columns"]) == df.width:
         df.columns = [str(c) for c in t["columns"]]
-    return df
+    from excel_io import tidy_types
+    return tidy_types(df)

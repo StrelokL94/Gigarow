@@ -6,13 +6,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _early_settings():
-    """Settings that must be applied before Polars is imported (threads, cache folder)."""
+    """Settings that must be applied before the program's modules are imported (threads, cache folder, decimal sign)."""
     try:
-        from PySide6.QtCore import QSettings
-        from version import APP_ID
-        st = QSettings(APP_ID, APP_ID)
+        from PySide6.QtCore import QLocale
+        from version import settings
+        st = settings()
         threads = int(st.value("threads", 0) or 0)
         cache = st.value("cache_dir", "") or ""
+        os.environ.setdefault("GIGAROW_DECIMAL", st.value("decimal_sign", "") or QLocale.system().decimalPoint())
+        short = QLocale.system().dateFormat(QLocale.ShortFormat)                # M/d/yyyy or dd/MM/yyyy
+        os.environ.setdefault("GIGAROW_DATES", st.value("date_order", "") or
+                              ("mdy" if -1 < short.find("M") < short.find("d") and not short.startswith("y") else "dmy"))
     except Exception:  # noqa: BLE001
         threads, cache = 0, ""
     # Default: every logical CPU core

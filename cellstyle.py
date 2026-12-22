@@ -31,17 +31,21 @@ def fork(doc):
 
 
 def snapshot(doc):
-    """What an undo state keeps of the formatting: the style tables and the table (both replaced, never changed in place)."""
-    return (getattr(doc, "cell_styles", None), getattr(doc, "col_styles", None), getattr(doc, "table", None))
+    """What an undo state keeps of the formatting: the style tables, the table and the column filters / hidden rows
+    behind the filter text (all replaced, never changed in place)."""
+    return (getattr(doc, "cell_styles", None), getattr(doc, "col_styles", None), getattr(doc, "table", None),
+            getattr(doc, "col_filters", None))
 
 
 def restore(doc, snap):
-    snap = snap if snap and len(snap) == 3 else (None, None, None)
-    doc.cell_styles, doc.col_styles, doc.table = snap
+    snap = snap if snap and len(snap) == 4 else (None, None, None, None)
+    doc.cell_styles, doc.col_styles, doc.table, doc.col_filters = snap
     if doc.cell_styles is None:
         doc.cell_styles = {}
     if doc.col_styles is None:
         doc.col_styles = {}
+    if doc.col_filters is None:
+        doc.col_filters = {}
     bump(doc)
 
 

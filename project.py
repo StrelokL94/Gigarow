@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import zipfile
 
@@ -144,13 +145,13 @@ def _restore(doc, sh, z):
     doc.regions = []
     for r in sh.get("regions") or []:
         with z.open(r["rids"]) as f:
-            rids = pl.read_parquet(f).get_column("rid").cast(pl.UInt32)
+            rids = pl.read_parquet(f, glob=False).get_column("rid").cast(pl.UInt32)
         doc.regions.append({"col": r["col"], "text": r["text"], "anchor": r["anchor"], "rids": rids,
                             "key": shared_key(r["text"], r["anchor"], doc.columns.index(r["col"]))
                             if r["col"] in doc.columns else None})
     for c, t in doc.formulas.items():
         try:
-            _, comp = doc._compile_info(t, doc.formula_anchor.get(c))
+            _, comp = doc._compile_info(t, doc.formula_anchor.get(c), info_only=True)
             doc.formula_deps[c] = comp.deps
             if hasattr(doc, "formula_agg"):
                 doc.formula_agg[c] = comp.has_agg
@@ -171,10 +172,14 @@ def _restore(doc, sh, z):
     return doc
 
 
-def load(path: str, cache_dir: str | None = None):
+def load(path: str):
     """Returns [(doc, state)]. Large sheets are opened in large-file mode from an extracted copy."""
     out = []
+    if not zipfile.is_zipfile(path):
+        raise ValueError("This is not a Gigarow project file, or it is damaged.")
     with zipfile.ZipFile(path) as z:
+        if "manifest.json" not in z.namelist():
+            raise ValueError("This is not a Gigarow project file.")
         manifest = json.loads(z.read("manifest.json"))
         if manifest.get("format") != FORMAT:
             raise ValueError("This is not a Gigarow project file.")
@@ -185,20 +190,20 @@ def load(path: str, cache_dir: str | None = None):
                 out.append((doc, sh.get("state") or {}))
                 continue
             if sh.get("large"):
-                from largefile import DiskDocument, cache_dir as cdir
-                target = os.path.join(cache_dir or cdir(), f"project-{os.getpid()}-{sh['data']}")
-                with z.open(sh["data"]) as src, open(target, "wb") as dst:
-                    while True:
-                        b = src.read(16 << 20)
-                        if not b:
-                            break
-                        dst.write(b)
-                doc = DiskDocument.open(target)
+                from largefile import DiskDocument, _new_path, _remove
+                target = _new_path("project")
+                try:
+                    with z.open(sh["data"]) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst, 16 << 20)
+                    doc = DiskDocument.open(target)      # (makes a copy of its own)
+                finally:
+                    _remove(target)
+                doc.owned.add(doc.src_cache)
                 doc.title = sh["title"]
                 doc.path = None
             else:
                 with z.open(sh["data"]) as f:
-                    df = pl.read_parquet(f)
+                    df = pl.read_parquet(f, glob=False)
                 doc = Document(df, title=sh["title"], separator=sh.get("separator", ","))
             doc.project_path = path
             out.append((_restore(doc, sh, z), sh.get("state") or {}))

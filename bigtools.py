@@ -11,7 +11,7 @@ import re
 
 import polars as pl
 
-from engine import RID
+from engine import RID, agg_exprs, as_text_expr, as_text_series, cast_expr, fit_sums, is_text
 
 
 # ------------------------------------------------------------------ the data of a sheet as a lazy table
@@ -28,11 +28,12 @@ def _count(lf) -> int:
 
 
 _BAD = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
+_DEVICES = re.compile(r"(con|prn|aux|nul|com\d|lpt\d)(\..*)?", re.I)         # names Windows keeps for itself
 
 
 def safe_name(text, fallback="part") -> str:
-    s = _BAD.sub("_", "" if text is None else str(text)).strip(" .")
-    return (s[:80] or fallback)
+    s = _BAD.sub("_", "" if text is None else str(text)).strip(" .")[:80].strip(" .") or fallback
+    return "_" + s if _DEVICES.fullmatch(s) else s
 
 
 # ------------------------------------------------------------------ split a file
@@ -72,20 +73,26 @@ def split_by_column(doc, folder, column, fmt="csv", view_only=False, sep=",", ma
         raise ValueError(f"No column called {column}")
     os.makedirs(folder, exist_ok=True)
     lf = lazy_source(doc, view_only)
-    vals = lf.select(pl.col(column)).unique().collect().get_column(column).to_list()
+    x = pl.col(column)
+    blank = x.is_null() | (x.cast(pl.String) == "") if is_text(lf.collect_schema()[column]) else x.is_null()
+    vals = lf.select(pl.when(~blank).then(x).alias(column)).unique().collect().get_column(column)
+    text = as_text_series(vals).to_list()
+    vals = vals.to_list()
     if len(vals) > max_parts:
         raise ValueError(f"“{column}” has {len(vals):,} different values – that would make too many files "
                          f"(the limit is {max_parts}). Pick a column with fewer values.")
-    vals.sort(key=lambda v: (v is None, str(v).lower()))
+    text = dict(zip(vals, text))
+    vals.sort(key=lambda v: (v is None, str(v).lower(), str(v)))
     ext = "parquet" if fmt == "parquet" else "csv"
     used, out = set(), []
     for k, v in enumerate(vals):
-        name = safe_name("(blank)" if v is None or v == "" else v, "value")
-        if name.lower() in used:                               # case-insensitive file systems
-            name = f"{name}_{k + 1}"
+        base = name = safe_name("(blank)" if v is None else text[v], "value")
+        n = 1
+        while name.lower() in used:                            # case-insensitive file systems
+            n += 1
+            name = f"{base}_{n}"
         used.add(name.lower())
-        cond = pl.col(column).is_null() | (pl.col(column).cast(pl.String) == "") if v is None or v == "" \
-            else (pl.col(column) == v)
+        cond = blank if v is None else (x == v)
         p = os.path.join(folder, f"{name}.{ext}")
         _write(lf.filter(cond), p, fmt, sep)
         out.append(p)
@@ -101,23 +108,23 @@ def join_preview(doc, other_path, left_key, right_key, how, opts=None, sample=15
     from largefile import convert_to_cache
     _R = RID
     cache, _ = convert_to_cache(other_path, opts)
-    right = pl.scan_parquet(cache).drop(_R)
+    right = pl.scan_parquet(cache, glob=False).drop(_R)
     left = lazy_source(doc, False)
     ldt, rdt = left.collect_schema()[left_key], right.collect_schema()[right_key]
     if ldt != rdt:
-        left = left.with_columns(pl.col(left_key).cast(pl.String))
-        right = right.with_columns(pl.col(right_key).cast(pl.String))
+        left = left.with_columns(as_text_expr(pl.col(left_key), ldt).alias(left_key))
+        right = right.with_columns(as_text_expr(pl.col(right_key), rdt).alias(right_key))
     lk, rk = pl.col(left_key), pl.col(right_key)
     n_left, n_right = _count(left), _count(right)
-    rcount = right.filter(rk.is_not_null()).group_by(right_key).agg(pl.len().alias("__n")) \
-        .rename({right_key: "__k"})
-    j = left.select(lk.alias("__k")).join(rcount, on="__k", how="left")
-    st = j.select(pl.col("__n").is_not_null().sum().alias("matched"),
-                  pl.col("__n").fill_null(0).sum().alias("pairs")).collect().row(0, named=True)
+    rcount = right.filter(rk.is_not_null()).group_by(right_key).agg(pl.len().alias("\x00n")) \
+        .rename({right_key: "\x00k"})
+    j = left.select(lk.alias("\x00k")).join(rcount, on="\x00k", how="left")
+    st = j.select(pl.col("\x00n").is_not_null().sum().alias("matched"),
+                  pl.col("\x00n").fill_null(0).cast(pl.Int64).sum().alias("pairs")).collect().row(0, named=True)
     matched, pairs = int(st["matched"]), int(st["pairs"])
-    dup_keys = int(rcount.filter(pl.col("__n") > 1).select(pl.len()).collect().item())
-    right_only = int(right.select(rk.alias("__k")).filter(pl.col("__k").is_not_null()).unique()
-                     .join(left.select(lk.alias("__k")).unique(), on="__k", how="anti")
+    dup_keys = int(rcount.filter(pl.col("\x00n") > 1).select(pl.len()).collect().item())
+    right_only = int(right.select(rk.alias("\x00k")).filter(pl.col("\x00k").is_not_null()).unique()
+                     .join(left.select(lk.alias("\x00k")).unique(), on="\x00k", how="anti")
                      .select(pl.len()).collect().item())
     unmatched = n_left - matched
     if how == "inner":
@@ -132,9 +139,10 @@ def join_preview(doc, other_path, left_key, right_key, how, opts=None, sample=15
         result = unmatched
     else:
         result = pairs + unmatched
-    head = left.join(right, left_on=left_key, right_on=right_key, how=how, suffix=" (2)", coalesce=True) \
+    head = left.join(right, left_on=left_key, right_on=right_key, how=how, suffix=" (2)", coalesce=True,
+                     maintain_order="left_right" if how == "full" else "left") \
         .head(sample).collect() if how not in ("semi", "anti") else \
-        left.join(right, left_on=left_key, right_on=right_key, how=how).head(sample).collect()
+        left.join(right, left_on=left_key, right_on=right_key, how=how, maintain_order="left").head(sample).collect()
     return {"left_rows": n_left, "right_rows": n_right, "matched": matched, "unmatched": unmatched,
             "right_only_keys": right_only, "duplicate_keys_in_other": dup_keys, "result_rows": result,
             "sample": head}
@@ -151,7 +159,7 @@ def _as_date(col, dtype):
         return c
     if dtype == pl.Datetime or isinstance(dtype, pl.Datetime):
         return c.dt.date()
-    return c.cast(pl.String).str.strip_chars().str.to_date(strict=False)
+    return cast_expr(col, "Date", dtype)
 
 
 def period_summary(doc, date_col, period="Month", aggs=(), fill_gaps=False, view_only=False):
@@ -167,13 +175,15 @@ def period_summary(doc, date_col, period="Month", aggs=(), fill_gaps=False, view
     for col, how in aggs:
         if how not in AGGS or col not in sch:
             raise ValueError(f"Unknown summary {how} of {col}")
-        x = pl.col(col)
-        if how != "count" and sch[col] == pl.String:
-            x = x.str.strip_chars().cast(pl.Float64, strict=False)
-        e = {"sum": x.sum(), "mean": x.mean(), "count": x.count(), "min": x.min(), "max": x.max()}[how]
-        exprs.append(e.alias(f"{how.title()} of {col}"))
-    out = (lf.with_columns(d.dt.truncate(PERIODS[period]).alias("Period")).filter(pl.col("Period").is_not_null())
-           .group_by("Period").agg(exprs).sort("Period").collect())
+        fn = {"sum": "Sum", "mean": "Average", "count": "Count", "min": "Min", "max": "Max"}[how]
+        if how in ("min", "max") and is_text(sch[col]):           # numbers stored as text
+            from formula import _textnum
+            x = _textnum(pl.col(col))
+            exprs.append((x.min() if how == "min" else x.max()).alias(f"{how.title()} of {col}"))
+        else:
+            exprs += agg_exprs(fn, col, sch[col], f"{how.title()} of {col}")
+    out = fit_sums(lf.with_columns(d.dt.truncate(PERIODS[period]).alias("\x00p")).filter(pl.col("\x00p").is_not_null())
+                   .group_by("\x00p").agg(exprs).sort("\x00p").collect()).rename({"\x00p": "Period"})
     bad = _count(lf) - int(out["Rows"].sum()) if out.height else _count(lf)
     if fill_gaps and out.height > 1:
         lo, hi = out["Period"].min(), out["Period"].max()
@@ -215,8 +225,8 @@ def similar_names(doc, column, view_only=False, limit=100_000):
     t = t.group_by("v").agg(pl.len().alias("n")).with_columns(name_key_expr(pl.col("v")).alias("k"))
     g = t.filter(pl.col("k") != "").group_by("k").agg(
         pl.len().alias("Spellings"), pl.col("n").sum().alias("Rows"),
-        pl.col("v").sort_by("n", descending=True).head(4).alias("ex")).filter(pl.col("Spellings") > 1) \
-        .sort("Rows", descending=True).head(limit).collect()
+        pl.col("v").sort_by(["n", "v"], descending=[True, False]).head(4).alias("ex")).filter(pl.col("Spellings") > 1) \
+        .sort(["Rows", "k"], descending=[True, False]).head(limit).collect()
     return g.select(pl.col("k").alias("Clean name"), "Spellings", "Rows",
                     pl.col("ex").list.join("  |  ").alias("Written as"))
 
@@ -227,21 +237,27 @@ def fuzzy_lookup(left_doc, left_col, right_doc, right_col, return_cols=(), typo_
     Exact after cleaning first; with typo_ratio > 0 (e.g. 0.9) the leftovers are matched by similarity."""
     left = lazy_source(left_doc, view_only).select(pl.col(left_col).cast(pl.String).alias("Name")) \
         .filter(pl.col("Name").is_not_null() & (pl.col("Name") != "")).group_by("Name").agg(pl.len().alias("Rows"))
-    cols = [right_col] + [c for c in return_cols if c != right_col]
-    right = lazy_source(right_doc, False).select([pl.col(c) for c in cols])
-    right = right.with_columns(pl.col(right_col).cast(pl.String).alias("__rn"),
-                               name_key_expr(pl.col(right_col)).alias("__k")).filter(pl.col("__k") != "") \
-        .unique(subset="__k", keep="first", maintain_order=True)
-    ldf = left.with_columns(name_key_expr(pl.col("Name")).alias("__k")).collect()
+    # the columns that come along keep their names, unless the result has one like that already
+    back, taken = {}, {"Name", "Rows", "Match", "Score", "\x00k"}
+    for c in dict.fromkeys(return_cols):
+        if c != right_col:
+            back[c], k = c, 2
+            while back[c] in taken:
+                back[c], k = f"{c} ({k})", k + 1
+            taken.add(back[c])
+    right = lazy_source(right_doc, False).select(
+        pl.col(right_col).cast(pl.String).alias("Match"), *[pl.col(c).alias(n) for c, n in back.items()],
+        name_key_expr(pl.col(right_col)).alias("\x00k")).filter(pl.col("\x00k") != "") \
+        .unique(subset="\x00k", keep="first", maintain_order=True)
+    ldf = left.with_columns(name_key_expr(pl.col("Name")).alias("\x00k")).collect()
     if ldf.height > max_distinct:
         raise ValueError(f"{ldf.height:,} different names – the limit is {max_distinct:,}. Filter the sheet first.")
     rdf = right.collect()
-    out = ldf.join(rdf.rename({right_col: "Match"}) if right_col != "Name" else rdf, on="__k", how="left")
+    out = ldf.join(rdf, on="\x00k", how="left")
     out = out.with_columns(pl.when(pl.col("Match").is_not_null()).then(pl.lit(1.0)).alias("Score"))
     if typo_ratio and typo_ratio > 0:
-        out = _typo_pass(out, rdf, right_col, typo_ratio)
-    keep = ["Name", "Rows", "Match", "Score"] + [c for c in return_cols if c != right_col]
-    return out.select([c for c in keep if c in out.columns]).sort("Rows", descending=True)
+        out = _typo_pass(out, rdf, typo_ratio)
+    return out.select(["Name", "Rows", "Match", "Score", *back.values()]).sort(["Rows", "Name"], descending=[True, False])
 
 
 def _similarity(a, b):
@@ -253,13 +269,13 @@ def _similarity(a, b):
         return difflib.SequenceMatcher(None, a, b).ratio()
 
 
-def _typo_pass(out, rdf, right_col, ratio, cap=2000):
+def _typo_pass(out, rdf, ratio, cap=2000):
     """Match what is still unmatched to the most similar clean name that starts with the same two letters."""
     blocks = {}
-    for k in rdf.get_column("__k").to_list():
+    for k in rdf.get_column("\x00k").to_list():
         blocks.setdefault(k[:2], []).append(k)
-    rindex = {r["__k"]: r for r in rdf.to_dicts()}
-    keys, rows = out.get_column("__k").to_list(), out.to_dicts()
+    rindex = {r["\x00k"]: r for r in rdf.to_dicts()}
+    keys, rows = out.get_column("\x00k").to_list(), out.to_dicts()
     for i, (k, row) in enumerate(zip(keys, rows)):
         if row.get("Match") is not None or not k:
             continue
@@ -272,11 +288,7 @@ def _typo_pass(out, rdf, right_col, ratio, cap=2000):
                 best, best_s = cand, s
         if best is not None:
             r = rindex[best]
-            row["Match"] = r[right_col]
-            row["Score"] = round(best_s, 3)
-            for c in rdf.columns:
-                if c not in ("__k", "__rn", right_col) and c in row:
-                    row[c] = r[c]
+            row.update({c: v for c, v in r.items() if c != "\x00k"}, Score=round(best_s, 3))
             rows[i] = row
     return pl.DataFrame(rows, schema=out.schema, infer_schema_length=None) if rows else out
 

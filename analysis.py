@@ -8,10 +8,10 @@ import unicodedata
 import polars as pl
 
 from autofilter import _base_lazy, _collect
-from engine import RID, fmt_value, is_numeric, is_text
+from engine import RID, agg_exprs, as_text_expr, fit_sums, fmt_value, is_numeric, is_text, no_empty_text_expr
 
-AGGS = {"Sum": "sum", "Count": "count", "Average": "mean", "Min": "min", "Max": "max", "Distinct count": "n_unique",
-        "Median": "median"}
+AGGS = {"Sum": "Sum", "Count": "Count", "Average": "Average", "Min": "Min", "Max": "Max", "Distinct count": "Count distinct",
+        "Median": "Median"}
 
 
 def _lazy(doc):
@@ -25,18 +25,22 @@ def profile(doc, col, bins=20) -> dict:
     dt = doc.schema[col]
     blank = x.is_null() | (x.cast(pl.String) == "") if is_text(dt) else x.is_null()
     base = _collect(doc, lf.select(pl.len().alias("rows"), blank.sum().alias("blanks"),
-                                   x.n_unique().alias("distinct"))).row(0, named=True)
+                                   *agg_exprs("Count distinct", col, dt, "distinct"))).row(0, named=True)
     out = {"column": col, "type": str(dt), **base}
-    top = _collect(doc, lf.filter(~blank).group_by(col).agg(pl.len().alias("n"))
-                   .sort(["n", col], descending=[True, False]).head(10))
+    top = _collect(doc, lf.filter(~blank).group_by(col).agg(pl.len().alias("\x00n"))
+                   .sort(["\x00n", col], descending=[True, False]).head(10))
     out["top"] = [(fmt_value(v), int(n)) for v, n in top.iter_rows()]
     if is_numeric(dt):
-        st = _collect(doc, lf.select(x.min().alias("min"), x.max().alias("max"), x.mean().alias("mean"),
-                                     x.median().alias("median"), x.std().alias("std"), x.sum().alias("sum"))).row(0, named=True)
+        if dt.is_float():                              # (#DIV/0! has no place in a statistic)
+            x = pl.when(x.is_finite()).then(x)
+            lf = lf.with_columns(x.alias(col))
+        st = fit_sums(_collect(doc, lf.select(x.min().alias("min"), x.max().alias("max"), x.mean().alias("mean"),
+                                              x.median().alias("median"), x.std().alias("std"),
+                                              *agg_exprs("Sum", col, dt, "sum")))).row(0, named=True)
         out["stats"] = st
         lo, hi = st["min"], st["max"]
         if lo is not None and hi is not None and hi > lo:
-            w = (hi - lo) / bins
+            w = hi / bins - lo / bins
             b = (((x - lo) / w).floor().clip(0, bins - 1)).cast(pl.Int64).alias("b")
             h = _collect(doc, lf.filter(x.is_not_null()).select(b).group_by("b").agg(pl.len().alias("n")))
             counts = [0] * bins
@@ -55,17 +59,18 @@ def profile(doc, col, bins=20) -> dict:
 
 # ------------------------------------------------------------------ similar spellings
 def norm_key(s: str) -> str:
-    s = unicodedata.normalize("NFKD", str(s)).encode("ascii", "ignore").decode()
-    s = re.sub(r"[^\w]+", " ", s.lower())
-    return re.sub(r"\s+", " ", s).strip()
+    """The value without case, accents and punctuation, in any alphabet. C++ and C#, 5 and -5 stay different."""
+    s = "".join(ch for ch in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(ch)).casefold()
+    s = re.sub(r"(?<![\w)])[-\u2212](?=[\d.,]*\d)", "\x00", s.strip())
+    return re.sub(r"[^\w+#%\x00]+", " ", s).strip().replace("\x00", "-")
 
 
 def similar_groups(doc, col, cutoff=0.82, limit=20000) -> list[dict]:
     """Groups of values that are probably the same thing written differently
     ('Madrid', 'madrid ', 'MADRID', 'Madird'). Each group: canonical = the most frequent spelling."""
     lf = _base_lazy(doc)
-    vc = _collect(doc, lf.select(pl.col(col).cast(pl.String)).drop_nulls().group_by(col)
-                  .agg(pl.len().alias("n")).sort("n", descending=True).head(limit))
+    vc = _collect(doc, lf.select(pl.col(col).cast(pl.String).alias("v")).drop_nulls().group_by("v")
+                  .agg(pl.len().alias("n")).sort(["n", "v"], descending=[True, False]).head(limit))
     vals = [(v, int(n)) for v, n in vc.iter_rows() if v != ""]
     by_key: dict[str, list] = {}
     for v, n in vals:
@@ -85,9 +90,11 @@ def similar_groups(doc, col, cutoff=0.82, limit=20000) -> list[dict]:
         for i, k in enumerate(order):
             if len(k) < 4:
                 continue
-            for m in difflib.get_close_matches(k, order[:i], n=1, cutoff=cutoff):
-                parent[find(k)] = find(m)
-                break
+            digits = re.sub(r"\D", "", k)               # (Street 12 and Street 13 are not a typing error)
+            for m in difflib.get_close_matches(k, order[:i], n=5, cutoff=cutoff):
+                if re.sub(r"\D", "", m) == digits:
+                    parent[find(k)] = find(m)
+                    break
     groups: dict[str, list] = {}
     for k in keys:
         groups.setdefault(find(k), []).extend(by_key[k])
@@ -102,34 +109,68 @@ def similar_groups(doc, col, cutoff=0.82, limit=20000) -> list[dict]:
 
 
 # ------------------------------------------------------------------ compare two tables
+def _alike(a, b, ta, tb):
+    """Two columns in a form in which the same values are equal: 1 and 1.0, a date and that day at 0:00, "" and empty."""
+    def kind(t):
+        return "n" if t.is_numeric() else "d" if t in (pl.Date, pl.Datetime) else "x"
+    if ta != tb and kind(ta) == kind(tb) == "n":
+        if ta.is_integer() and tb.is_integer():
+            return a.cast(pl.Int64, strict=False), b.cast(pl.Int64, strict=False)
+        return a.cast(pl.Float64), b.cast(pl.Float64)
+    if ta != tb and kind(ta) == kind(tb) == "d":
+        return a.cast(pl.Datetime("us")), b.cast(pl.Datetime("us"))
+    if ta == tb and not is_text(ta):
+        return a, b
+    a, b = (as_text_expr(e.cast(pl.String) if is_text(t) else e, pl.String if is_text(t) else t) for e, t in ((a, ta), (b, tb)))
+    return pl.when(a != "").then(a), pl.when(b != "").then(b)
+
+
 def compare(doc_a, doc_b, keys, cols=None, show_same=False) -> pl.DataFrame:
     """Rows of A and B matched by the key columns. Status: Added (only in B), Removed (only in A),
-    Changed (some compared column differs), Same."""
-    a, b = _lazy(doc_a), _lazy(doc_b)
+    Changed (some compared column differs), Same. Of rows with the same key the first one belongs to the first one of
+    the other sheet, the second one to the second one, and so on."""
+    sa, sb = doc_a.schema, doc_b.schema
     common = [c for c in doc_a.columns if c in doc_b.columns and c not in keys]
     cols = [c for c in (cols or common) if c in common]
-    a = a.select(keys + cols).with_columns(pl.lit(True).alias("__in_a"))
-    b = b.select(keys + cols).with_columns(pl.lit(True).alias("__in_b"))
-    cast = [pl.col(k).cast(pl.String) for k in keys]
-    j = a.with_columns(cast).join(b.with_columns(cast), on=keys, how="full", coalesce=True, suffix=" (B)")
-    diffs = [(pl.col(c).cast(pl.String).fill_null("\0") != pl.col(f"{c} (B)").cast(pl.String).fill_null("\0"))
-             for c in cols]
+    pairs = {k: _alike(pl.col(k), pl.col(k), sa[k], sb[k]) for k in keys}
+    on, sides = [f"\x00{i}" for i in range(len(keys))], []
+    for doc, side in ((doc_a, 0), (doc_b, 1)):
+        lf = _lazy(doc).select([pairs[k][side].alias(n) for n, k in zip(on, keys)] +
+                               [pl.col(c).alias(f"{'ab'[side]}{i}") for i, c in enumerate(cols)])
+        sides.append(lf)
+    # a key that is there more than once: number its rows (only then, it needs all of the data in memory)
+    if any(_collect(d, lf.group_by(on).agg(pl.len().alias("n")).select((pl.col("n") > 1).any())).item()
+           for d, lf in zip((doc_a, doc_b), sides)):
+        sides = [lf.with_columns(pl.int_range(pl.len()).over(on).alias("\x00n")) for lf in sides]
+        on = on + ["\x00n"]
+    a, b = sides[0].with_columns(pl.lit(True).alias("in_a")), sides[1].with_columns(pl.lit(True).alias("in_b"))
+    j = a.join(b, on=on, how="full", coalesce=True, nulls_equal=True)
+    diffs = []
+    for i, c in enumerate(cols):
+        x, y = _alike(pl.col(f"a{i}"), pl.col(f"b{i}"), sa[c], sb[c])
+        diffs.append(x.ne_missing(y))
     changed_list = pl.concat_str([pl.when(d).then(pl.lit(c + ", ")).otherwise(pl.lit("")) for d, c in zip(diffs, cols)]) \
         if cols else pl.lit("")
-    status = (pl.when(pl.col("__in_a").is_null()).then(pl.lit("Added"))
-              .when(pl.col("__in_b").is_null()).then(pl.lit("Removed"))
+    status = (pl.when(pl.col("in_a").is_null()).then(pl.lit("Added"))
+              .when(pl.col("in_b").is_null()).then(pl.lit("Removed"))
               .when(pl.any_horizontal(diffs) if cols else pl.lit(False)).then(pl.lit("Changed"))
               .otherwise(pl.lit("Same")))
-    out = j.with_columns(status.alias("Status"),
-                         changed_list.str.strip_chars_end(", ").alias("Changed columns"))
-    order = ["Status"] + keys + ["Changed columns"]
-    for c in cols:
-        order += [c, f"{c} (B)"]
-    out = out.select(order)
+    out = j.with_columns(status.alias("\x00s"))
     if not show_same:
-        out = out.filter(pl.col("Status") != "Same")
-    rank = pl.col("Status").replace_strict({"Changed": 0, "Added": 1, "Removed": 2, "Same": 3}, return_dtype=pl.Int8)
-    return _collect(doc_a, out.with_columns(rank.alias("__r")).sort(["__r"] + keys).drop("__r"))
+        out = out.filter(pl.col("\x00s") != "Same")
+    changed_list = pl.when(pl.col("\x00s") == "Changed").then(changed_list.str.strip_chars_end(", "))
+    rank = pl.col("\x00s").replace_strict({"Changed": 0, "Added": 1, "Removed": 2, "Same": 3}, return_dtype=pl.Int8)
+    out = _collect(doc_a, out.with_columns(rank.alias("\x00r"), changed_list.alias("\x00c")).sort(["\x00r"] + on))
+    want, taken = [("\x00s", "Status"), *zip(on, keys), ("\x00c", "Changed columns")], set()
+    for i, c in enumerate(cols):
+        want += [(f"a{i}", c), (f"b{i}", f"{c} (B)")]
+    names = []
+    for n, c in want:                                  # (a column of the sheets may be called Status too)
+        while c in taken:
+            c += " (2)"
+        taken.add(c)
+        names.append(pl.col(n).alias(c))
+    return out.select(names)
 
 
 def compare_summary(df: pl.DataFrame) -> dict:
@@ -151,6 +192,16 @@ def table_name(title: str, used: set) -> str:
     return name
 
 
+_SQL_WORDS = {"table", "from", "where", "join", "on", "as", "union", "left", "right", "inner", "full", "cross", "limit",
+              "having", "order", "group", "using", "values", "with", "select", "natural", "offset", "end", "case", "all",
+              "current_date", "distinct", "exists", "false", "interval", "lateral", "null", "trim", "true", "user"}
+
+
+def sql_name(name: str) -> str:
+    """A table name as it is written in a query."""
+    return f'"{name}"' if name.lower() in _SQL_WORDS or not name.isidentifier() else name
+
+
 def run_sql(query: str, tables: dict, limit: int | None = None) -> pl.DataFrame:
     """tables: {name: document}. Standard SQL (SELECT … FROM … JOIN … WHERE … GROUP BY … ORDER BY)."""
     ctx = pl.SQLContext()
@@ -167,47 +218,51 @@ def pivot(doc, rows, columns, values, totals=True, limit_cols=500) -> pl.DataFra
     """rows / columns: column names; values: [(column, aggregation label)]."""
     if not values:
         values = [(rows[0] if rows else doc.columns[0], "Count")]
-    lf = _lazy(doc)
+    schema, lf = doc.schema, _lazy(doc)
     aggs, names = [], []
-    for c, how in values:
-        fn = AGGS.get(how, "sum")
+    for c, how in dict.fromkeys(tuple(v) for v in values):
         nm = f"{how} of {c}"
-        e = pl.col(c)
-        e = e.count() if fn == "count" else getattr(e, fn)()
-        aggs.append(e.alias(nm))
+        aggs += agg_exprs(AGGS.get(how, "Sum"), c, schema[c], nm)
         names.append(nm)
-    keys = list(rows) + list(columns)
-    if not keys:
-        return _collect(doc, lf.select(aggs))
-    g = _collect(doc, lf.group_by(keys).agg(aggs))
-    if columns:
-        n_cols = g.select(pl.struct(columns).n_unique()).item()
+    rows = list(dict.fromkeys(rows))
+    columns = [c for c in dict.fromkeys(columns) if c not in rows]
+    if not rows and not columns:
+        return fit_sums(_collect(doc, lf.select(aggs)))
+    lf = lf.with_columns([no_empty_text_expr(k, schema[k]).alias(f"\x00{k}") for k in rows + columns])
+    on = [f"\x00{c}" for c in columns]
+
+    def table(idx):
+        """The values per group of idx, with the columns of the pivot next to each other."""
+        if not idx and not columns:
+            return fit_sums(_collect(doc, lf.select(aggs)))
+        g = fit_sums(_collect(doc, lf.group_by(idx + on).agg(aggs)))
+        if not columns:
+            return g
+        n_cols = g.select(pl.struct(on).n_unique()).item()
         if n_cols > limit_cols:
             raise ValueError(f"The column field has {n_cols:,} different values – too many columns "
                              f"(maximum {limit_cols}). Put it in Rows instead.")
-        g = g.sort(columns, nulls_last=True)       # column order of the pivot = sorted values
-        g = g.with_columns([pl.col(c).cast(pl.String).fill_null("(blank)") for c in columns])
-        if len(columns) > 1:
-            g = g.with_columns(pl.concat_str([pl.col(c) for c in columns], separator=" | ").alias("__colkey"))
-            on = "__colkey"
-        else:
-            on = columns[0]
-        g = g.pivot(on=on, index=rows or None, values=names, aggregate_function="first") if rows else \
-            g.select([on] + names).pivot(on=on, values=names, aggregate_function="first")
+        g = g.sort(on, nulls_last=True)            # column order of the pivot = sorted values
+        text = [as_text_expr(pl.col(k), schema[c]).fill_null("(blank)") for k, c in zip(on, columns)]
+        g = g.with_columns(pl.concat_str(text, separator=" | ").alias("\x00\x00key"), pl.lit("").alias("\x00\x00all"))
+        return g.pivot(on="\x00\x00key", index=idx or "\x00\x00all", values=names, aggregate_function="first") \
+            .drop("\x00\x00all", strict=False)
+    keys = [f"\x00{r}" for r in rows]
+    g = table(keys)
     if rows:
-        g = g.sort(rows, nulls_last=True)
+        g = g.sort(keys, nulls_last=True)
     if totals and rows:
-        num = [c for c, t in zip(g.columns, g.dtypes) if c not in rows and t.is_numeric()]
-        if num:
-            total = {c: None for c in g.columns}
-            for c in num:
-                total[c] = g.get_column(c).sum()
-            total[rows[0]] = "Grand total"
-            g = pl.concat([g.with_columns(pl.col(rows[0]).cast(pl.String)),
-                           pl.DataFrame([total], schema={c: (pl.String if c == rows[0] else t) for c, t in
-                                                         zip(g.columns, g.with_columns(pl.col(rows[0]).cast(pl.String)).dtypes)})],
-                          how="vertical_relaxed")
-    return g
+        # worked out again from the rows: the average of all is not the sum of the averages
+        total = table([])
+        g = g.with_columns(as_text_expr(pl.col(keys[0]), schema[rows[0]]))
+        g = pl.concat([g, total.with_columns(pl.lit("Grand total").alias(keys[0]))], how="diagonal_relaxed").select(g.columns)
+    taken, new = {c for c in g.columns if c not in keys}, {}
+    for k, r in zip(keys, rows):                   # (a value of the column field can have the name of a row field)
+        while r in taken:
+            r += " (2)"
+        taken.add(r)
+        new[k] = r
+    return g.rename(new)
 
 
 # ------------------------------------------------------------------ data quality report
@@ -293,8 +348,10 @@ def sample(doc, n=100_000, seed=1) -> pl.DataFrame:
         return _collect(doc, lf.drop(RID))
     p = min(1.0, n / total * 1.15 + 5 * (n ** 0.5) / total)
     limit = int(p * 2 ** 64) - 1
-    out = _collect(doc, lf.filter(pl.col(RID).hash(seed=seed) <= limit).drop(RID).head(n))
-    return out
+    out = _collect(doc, lf.filter(pl.col(RID).hash(seed=seed) <= limit))
+    if out.height > n:                     # a few too many: leave out some at random, not the ones at the end
+        out = out.sample(n, seed=seed).sort(RID)
+    return out.drop(RID)
 
 
 def column_quality(doc, n=10_000):
@@ -314,7 +371,8 @@ def column_quality(doc, n=10_000):
             empty = int((s.is_null() | (t == "")).sum())
             filled = h - empty
             num = t.str.replace_all(r"[\s,]", "").cast(pl.Float64, strict=False).is_not_null()
-            date = t.str.to_date(strict=False).is_not_null() | t.str.to_date("%d/%m/%Y", strict=False).is_not_null()
+            from formula import text_to_datetime
+            date = t.to_frame("t").select(text_to_datetime(pl.col("t")).is_not_null()).to_series()
             fits = int((num | date).sum())
             bad = filled - fits if filled and fits >= 0.8 * filled else 0
         else:

@@ -20,13 +20,8 @@ def rule_for(doc, col):
 
 
 def _num(text):
-    from formula import text_to_number  # noqa: F401  (kept for symmetry)
-    t = str(text).strip().replace(" ", "")
-    if "," in t and "." in t:
-        t = t.replace(",", "") if t.rfind(".") > t.rfind(",") else t.replace(".", "").replace(",", ".")
-    else:
-        t = t.replace(",", ".")
-    return float(t)
+    from formula import to_float
+    return to_float(str(text).replace(" ", ""))
 
 
 def describe(rule) -> str:

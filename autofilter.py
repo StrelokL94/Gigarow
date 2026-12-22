@@ -10,6 +10,9 @@ spec = {"kind": "values", "mode": "include"|"exclude", "values": [text keys], "b
 from __future__ import annotations
 
 import datetime as _dt
+import itertools
+import re
+from html import escape
 
 import polars as pl
 from PySide6.QtCore import QObject, QRunnable, QSize, Qt, QThreadPool, QTimer, Signal
@@ -18,6 +21,7 @@ from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QDialogButtonBo
                                QRadioButton, QSizePolicy, QSpinBox, QToolButton, QVBoxLayout)
 
 from engine import fmt_value, is_numeric
+from formula import column_ref, to_float
 from i18n import tr
 
 HIDDEN = "__hidden_rows__"     # rows hidden with Ctrl+9
@@ -31,7 +35,7 @@ def q(text) -> str:
 
 
 def ref(col) -> str:
-    return f"[{col}]"
+    return column_ref(col)
 
 
 def kind_of(dtype) -> str:
@@ -85,10 +89,36 @@ def filters_of(doc) -> dict:
         cf = {EXTRA: {"kind": "custom", "cond": current.lstrip("="), "label": "Advanced"}}
     if not current:
         cf = {}
-    if HIDDEN not in cf:
-        doc.hidden_rows = set()
+    doc.hidden_rows = hidden_ids(cf[HIDDEN]["cond"]) if HIDDEN in cf else set()     # (also after opening a project)
     doc.col_filters = cf
     return cf
+
+
+def hidden_ids(cond: str) -> set:
+    """The row ids a hidden_condition() hides."""
+    out = set()
+    for one, lo, hi in re.findall(r"ROW\(\)=(\d+)|ROW\(\)>=(\d+), ROW\(\)<=(\d+)", cond or ""):
+        out.update([int(one) - 1] if one else range(int(lo) - 1, int(hi)))
+    return out
+
+
+def move_hidden(doc, rm):
+    """Rows were inserted or deleted (rm: cellrefs.RowMap): the hidden rows stay the same rows."""
+    cf = getattr(doc, "col_filters", None) or {}
+    if HIDDEN not in cf or compose(cf, doc.columns) != (doc.filter_text or "").strip():
+        return
+    ids = {n for n in map(rm.new, hidden_ids(cf[HIDDEN]["cond"])) if n is not None}
+    try:
+        cond = hidden_condition(ids)
+    except ValueError:                   # (too many separate ranges: more than could be hidden by hand)
+        return
+    cf = dict(cf)
+    if cond:
+        cf[HIDDEN] = dict(cf[HIDDEN], cond=cond)
+    else:
+        del cf[HIDDEN]
+    doc.col_filters, doc.hidden_rows = cf, ids
+    doc.filter_text = compose(cf, doc.columns) or None
 
 
 def hidden_condition(rids) -> str | None:
@@ -126,8 +156,13 @@ def _collect(doc, lf):
 _VALUES_CACHE: dict = {}          # (document state, column, filters, search) -> answer; opened again = instant
 
 
+_TOKENS = itertools.count()
+
+
 def _state_key(doc):
-    return (id(doc), getattr(doc, "version", 0), getattr(doc, "cache", None), len(getattr(doc, "overlay", ()) or ()),
+    if getattr(doc, "_filter_token", None) is None:          # (id() is used again after a sheet is closed)
+        doc._filter_token = next(_TOKENS)
+    return (doc._filter_token, getattr(doc, "version", 0), getattr(doc, "cache", None), len(getattr(doc, "overlay", ()) or ()),
             len(getattr(doc, "steps", ()) or ()), getattr(doc, "stale_formulas", False),
             getattr(getattr(doc, "base", None), "height", None))
 
@@ -159,13 +194,13 @@ def _column_values(doc, col, where, search, limit) -> dict:
     vals = lf.filter(~blank)
     if search:
         vals = vals.filter(s.str.to_lowercase().str.contains(search.lower(), literal=True))
-    g = vals.group_by(col).agg(pl.len().alias("__n")).sort(col).head(limit + 1)
-    df = _collect(doc, g.with_columns(pl.col(col).cast(pl.String).alias("__k")))
+    g = vals.group_by(col).agg(pl.len().alias("\x00n")).sort(col).head(limit + 1)
+    df = _collect(doc, g.with_columns(pl.col(col).cast(pl.String).alias("\x00k")))
     truncated = df.height > limit
     df = df.head(limit)
     out = [(k, fmt_value(v), int(n)) for v, n, k in zip(df.get_column(col).to_list(),
-                                                          df.get_column("__n").to_list(),
-                                                          df.get_column("__k").to_list())]
+                                                          df.get_column("\x00n").to_list(),
+                                                          df.get_column("\x00k").to_list())]
     return {"values": out, "blanks": blanks, "truncated": truncated}
 
 
@@ -269,6 +304,7 @@ class FilterPopup(QFrame):
         self.search.textChanged.connect(lambda *_: self._timer.start())
         self._updating = False
         self.searched = ""
+        self._before = None
         self.blank_item = None
         self._load()
 
@@ -394,12 +430,18 @@ class FilterPopup(QFrame):
         if self.data and not self.data["truncated"] and not self.searched:
             self._updating = True
             low = t.lower()
+            if t and self._before is None:                   # the ticks come back when the search is emptied
+                self._before = [self.list.item(i).checkState() for i in range(self.list.count())]
             for i in range(1, self.list.count()):
                 it = self.list.item(i)
                 match = not low or low in it.text().lower()
                 it.setHidden(not match)
                 if t:
                     it.setCheckState(Qt.Checked if match else Qt.Unchecked)
+                elif self._before:
+                    it.setCheckState(self._before[i])
+            if not t:
+                self._before = None
             self._updating = False
             self._sync_all()
             self.search_active = bool(t)
@@ -515,9 +557,9 @@ class FilterPopup(QFrame):
         if not d.exec():
             return
         top, n, pct = d.values()
-        lf = _base_lazy(doc).select(pl.col(col).cast(pl.Float64, strict=False)).drop_nulls()
+        lf = _base_lazy(doc).select(col).filter(pl.col(col).cast(pl.Float64, strict=False).is_finite())
         total = _collect(doc, lf.select(pl.len())).item()
-        k = max(1, int(round(total * n / 100))) if pct else n
+        k = max(1, int(total * n / 100)) if pct else n
         srt = lf.sort(col, descending=top).head(k)
         edge = _collect(doc, srt.select(pl.col(col).last())).item()
         if edge is None:
@@ -566,13 +608,11 @@ OPS = {
 
 
 def _parse_date(s):
-    s = s.strip()
-    for f in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%m/%d/%Y", "%Y/%m/%d", "%Y-%m-%d %H:%M:%S"):
-        try:
-            return _dt.datetime.strptime(s, f).date()
-        except ValueError:
-            pass
-    raise ValueError(s)
+    from formula import read_when
+    d = read_when(s)
+    if d is None:
+        raise ValueError(s)
+    return d.date()
 
 
 def one_condition(col, kind, op, value) -> str:
@@ -580,7 +620,7 @@ def one_condition(col, kind, op, value) -> str:
     v = (value or "").strip()
     if kind == "number":
         try:
-            num = float(v.replace(" ", "").replace(",", ".") if v.count(",") == 1 and "." not in v else v.replace(",", ""))
+            num = to_float(v.replace(" ", "")) if v.count(",") <= 1 else float(v.replace(" ", "").replace(",", ""))
         except ValueError:
             raise ValueError(tr("Type a number, for example 1500 or 12.5")) from None
         n = fmt_num(num)
@@ -613,7 +653,7 @@ class CustomFilterDialog(QDialog):
         self.setWindowTitle(tr("Custom AutoFilter"))
         self.resize(560, 220)
         g = QGridLayout(self)
-        g.addWidget(QLabel(tr("Show rows where:") + f"  <b>{col}</b>"), 0, 0, 1, 2)
+        g.addWidget(QLabel(tr("Show rows where:") + f"  <b>{escape(str(col))}</b>"), 0, 0, 1, 2)
         ops = OPS[kind]
         self.op1, self.op2 = QComboBox(), QComboBox()
         self.v1, self.v2 = QComboBox(), QComboBox()

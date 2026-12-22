@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import threading
 
-import polars as pl
 from PySide6.QtCore import QObject, Signal
 
-from engine import fmt_value, is_numeric
+from engine import agg_exprs, fit_sums, fmt_value, is_numeric
 
 # key, label, needs a numeric column
 FUNCS = [
@@ -29,36 +28,22 @@ def available(dtype) -> list[tuple[str, str]]:
     return [(k, lab) for k, lab, needs in FUNCS if num or not needs]
 
 
-def expr_for(col: str, fn: str, dtype):
-    e = pl.col(col)
-    if fn == "sum":
-        return e.sum()
-    if fn == "avg":
-        return e.mean()
-    if fn == "median":
-        return e.median()
-    if fn == "min":
-        return e.min()
-    if fn == "max":
-        return e.max()
-    if fn == "count":
-        return e.cast(pl.String).filter(e.cast(pl.String) != "").count() if not is_numeric(dtype) else e.count()
-    if fn == "distinct":
-        return e.n_unique()
-    raise ValueError(fn)
+_NAMES = {"sum": "Sum", "avg": "Average", "min": "Min", "max": "Max", "count": "Count", "distinct": "Count distinct",
+          "median": "Median"}
+
+
+def _exprs(funcs, schema) -> list:
+    return [e for c, f in funcs.items() if c in schema for e in agg_exprs(_NAMES[f], c, schema[c], c)]
 
 
 def compute(doc, funcs: dict[str, str]) -> dict[str, object]:
     """{column: value} for {column: function key}; one pass over the (filtered) data."""
     schema = doc.schema
-    exprs = []
-    for col, fn in funcs.items():
-        if col in schema:
-            exprs.append(expr_for(col, fn, schema[col]).alias(col))
+    exprs = _exprs(funcs, schema)
     if not exprs:
         return {}
     lf = doc._filtered_lazy()
-    return doc._collect(lf.select(exprs)).row(0, named=True)
+    return fit_sums(doc._collect(lf.select(exprs))).row(0, named=True)
 
 
 def show(value, fn: str, fmt_cell=None) -> str:
@@ -76,11 +61,11 @@ class Worker(QObject):
     done = Signal(int, object)
 
     def run(self, gen: int, doc, lf, funcs, schema):
-        exprs = [expr_for(c, f, schema[c]).alias(c) for c, f in funcs.items() if c in schema]
+        exprs = _exprs(funcs, schema)
 
         def work():
             try:
-                res = doc._collect(lf.select(exprs)).row(0, named=True) if exprs else {}
+                res = fit_sums(doc._collect(lf.select(exprs))).row(0, named=True) if exprs else {}
             except Exception:  # noqa: BLE001
                 res = None
             try:

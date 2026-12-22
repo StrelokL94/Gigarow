@@ -180,7 +180,7 @@ def paint_table(printer_or_writer, doc, grid, rows_limit=5000, title=None, lands
     rows, _, _ = doc.get_block(0, n)
     idx = [doc.columns.index(c) for c in cols]
     scale = dpi / 96
-    widths = [max(int(grid.colw.get(c, 100) * scale * 0.9), int(40 * scale)) for c in cols]
+    widths = [min(max(int(grid.colw.get(c, 100) * scale * 0.9), int(40 * scale)), W) for c in cols]
     groups, cur, x = [], [], 0          # columns that fit across one page
     for i, w in enumerate(widths):
         if cur and x + w > W:
@@ -215,7 +215,7 @@ def paint_table(printer_or_writer, doc, grid, rows_limit=5000, title=None, lands
             if (r - start) % 2:
                 p.fillRect(QRectF(0, y, sum(widths[i] for i in g), rh), QColor("#f6f7f9"))
             for i in g:
-                txt = rows[r][idx[i]]
+                txt = " ".join(rows[r][idx[i]].split("\n"))
                 right = is_numeric(doc.schema[cols[i]])
                 fmt = grid.formats.get(cols[i])
                 if fmt:

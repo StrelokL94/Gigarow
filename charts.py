@@ -1,6 +1,8 @@
 """Chart dialog (bar, line, pie, scatter) built with Qt Charts."""
 from __future__ import annotations
 
+import math
+
 from PySide6.QtCharts import (QBarCategoryAxis, QBarSeries, QBarSet, QChart, QChartView, QLineSeries,
                               QPieSeries, QScatterSeries, QValueAxis, QCategoryAxis)
 from PySide6.QtCore import Qt
@@ -67,37 +69,51 @@ class ChartDialog(QDialog):
         ytitle = tr("Rows") if y == ROWS_COL else (y if kind == "Scatter" else f"{tr(agg)} {tr('of')} {y}")
         chart.setTitle(f"{ytitle} {tr('by')} {x}")
         chart.setAnimationOptions(QChart.NoAnimation)
-        ys = [float(v) if v is not None else 0.0 for v in ys]
+        ys = [float(v) if v is not None and math.isfinite(v) else None for v in ys]
         if kind != "Scatter":
             ys, ytitle = self._scale(ys, ytitle)
         if kind == "Pie":
             s = QPieSeries()
             for label, v in zip(xs, ys):
-                s.append(f"{label or '(empty)'}", max(v, 0))
+                if v and v > 0:
+                    s.append(f"{label or '(empty)'}", v)
             for sl in s.slices():
                 sl.setLabelVisible(s.count() <= 12)
             chart.addSeries(s)
             chart.legend().setAlignment(Qt.AlignRight)
         elif kind == "Bar":
             bs = QBarSet(ytitle)
-            bs.append(ys)
+            bs.append([v or 0.0 for v in ys])
+            known = [v for v in ys if v is not None]
             s = QBarSeries()
             s.append(bs)
             chart.addSeries(s)
             ax = QBarCategoryAxis()
-            ax.append([str(v) or "(empty)" for v in xs])
+            names = []
+            for v in xs:                                 # (the axis skips a name it has already: the bars would shift)
+                v = str(v) or "(empty)"
+                while v in names:
+                    v += "\u200b"
+                names.append(v)
+            ax.append(names)
             ax.setLabelsAngle(-45 if len(xs) > 8 else 0)
             chart.addAxis(ax, Qt.AlignBottom)
             s.attachAxis(ax)
-            ay = self._value_axis(ytitle, min(0.0, min(ys, default=0)), max(ys, default=1))
+            ay = self._value_axis(ytitle, min([0.0, *known]), max([0.0, *known]))
             chart.addAxis(ay, Qt.AlignLeft)
             s.attachAxis(ay)
             chart.legend().hide()
         elif kind == "Line":
-            s = QLineSeries()
+            lines = []                                   # a new piece after every gap (no value is not 0)
             for i, v in enumerate(ys):
-                s.append(i, v)
-            chart.addSeries(s)
+                if v is not None:
+                    if not lines or ys[i - 1] is None:
+                        lines.append(QLineSeries())
+                    lines[-1].append(i, v)
+            for s in lines:
+                chart.addSeries(s)
+                s.setPen(lines[0].pen())
+                s.setPointsVisible(s.count() == 1)
             ax = QCategoryAxis()
             step = max(1, len(xs) // 6)
             for i in range(0, len(xs), step):
@@ -105,10 +121,12 @@ class ChartDialog(QDialog):
             ax.setLabelsPosition(QCategoryAxis.AxisLabelsPositionOnValue)
             ax.setRange(0, max(1, len(xs) - 1))
             chart.addAxis(ax, Qt.AlignBottom)
-            s.attachAxis(ax)
-            ay = self._value_axis(ytitle, min(ys, default=0), max(ys, default=1))
+            known = [v for v in ys if v is not None]
+            ay = self._value_axis(ytitle, min(known, default=0), max(known, default=1))
             chart.addAxis(ay, Qt.AlignLeft)
-            s.attachAxis(ay)
+            for s in lines:
+                s.attachAxis(ax)
+                s.attachAxis(ay)
             chart.legend().hide()
         else:
             s = QScatterSeries()
@@ -125,10 +143,10 @@ class ChartDialog(QDialog):
 
     @staticmethod
     def _scale(ys, title):
-        top = max((abs(v) for v in ys), default=0)
+        top = max((abs(v) for v in ys if v is not None), default=0)
         for div, word in ((1e9, "billions"), (1e6, "millions"), (1e3, "thousands")):
             if top >= div * 10:
-                return [v / div for v in ys], f"{title} ({word})"
+                return [v if v is None else v / div for v in ys], f"{title} ({word})"
         return ys, title
 
     @staticmethod
@@ -139,7 +157,7 @@ class ChartDialog(QDialog):
             hi = lo + 1
         ay.setRange(lo, hi)
         ay.applyNiceNumbers()
-        ay.setLabelFormat("%.0f" if hi - lo >= 10 else "%.2f")
+        ay.setLabelFormat(f"%.{0 if hi - lo >= 10 else min(12, max(2, 1 - math.floor(math.log10(hi - lo))))}f")
         return ay
 
     def save_png(self):

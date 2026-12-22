@@ -6,6 +6,7 @@ Passwords are used for the connection only and are never saved (Refresh asks aga
 """
 from __future__ import annotations
 
+import datetime as _dt
 import os
 import re
 import tempfile
@@ -21,7 +22,7 @@ BATCH = 100_000
 LARGE_ROWS = 2_000_000          # results bigger than this (or than ~1/4 of the free memory) open in large-file mode
 
 
-class DbError(Exception):
+class DbError(RuntimeError):
     pass
 
 
@@ -42,8 +43,12 @@ def connect(p: dict, password: str | None = None, timeout=15):
             _need("pg8000.dbapi", "PostgreSQL")
             import pg8000.dbapi as pg
             kw = {"ssl_context": True} if p.get("ssl") else {}
-            return pg.connect(user=user, password=password, host=host, port=port or 5432,
-                              database=db or None, timeout=timeout, **kw)
+            con = pg.connect(user=user, password=password, host=host, port=port or 5432,
+                             database=db or None, timeout=timeout, **kw)
+            sock = getattr(con, "_usock", None)
+            if sock is not None:              # the limit is for connecting; a query may take longer than that
+                sock.settimeout(None)
+            return con
         if eng == "mysql":
             _need("pymysql", "MySQL")
             import pymysql
@@ -78,20 +83,13 @@ def dialect(engine):
     return {"mssql": "mssql", "mysql": "mysql"}.get(engine, "ansi")
 
 
-def quote(name: str, engine: str) -> str:
+def quote(name: str, engine: str, column=False) -> str:
     from getdata import quote_ident
-    return quote_ident(name, {"mssql": "mssql", "mysql": "mysql"}.get(engine, "sqlite"))
+    return quote_ident(name, engine, column)
 
 
 def table_query(table: str, engine: str) -> str:
     return f"SELECT * FROM {quote(table, engine)}"
-
-
-def preview_query(query: str, engine: str, n: int) -> str:
-    q = clean(query)
-    if engine == "mssql":
-        return f"SELECT TOP {n} * FROM ({q}) AS gigarow_preview"
-    return f"SELECT * FROM ({q}) AS gigarow_preview LIMIT {n}"
 
 
 def clean(query: str) -> str:
@@ -127,9 +125,19 @@ def read(p: dict, password, query: str, n_rows: int | None = None) -> pl.DataFra
     from getdata import _frame
     con = connect(p, password)
     try:
+        # only the first rows are asked for. The query itself stays as it is: inside another SELECT, some servers
+        # refuse an ORDER BY, a WITH or two columns of the same name
+        if n_rows and p["engine"] == "postgres":
+            cols, batches = _batches(con, "postgres", query, n_rows)
+            return _frame(cols, next(batches, []))
         cur = con.cursor()
-        cur.execute(preview_query(query, p["engine"], n_rows) if n_rows else clean(query))
-        cols = [d[0] for d in cur.description]
+        if n_rows:
+            cur.execute(f"SET ROWCOUNT {int(n_rows)}" if p["engine"] == "mssql" else
+                        f"SET SESSION sql_select_limit = {int(n_rows)}")
+        cur.execute(clean(query))
+        cols = [d[0] for d in cur.description or ()]
+        if not cols:
+            raise DbError("That query gives no table.")
         return _frame(cols, cur.fetchmany(n_rows) if n_rows else cur.fetchall())
     except DbError:
         raise
@@ -195,7 +203,7 @@ def stream_to_parquet(cols, batches, out_path, progress=None, cancelled=None) ->
             _frame(cols, []).write_parquet(out_path)
             return 0
         # different batches can have different types (a column that is empty in the first batch): relax them
-        lf = pl.concat([pl.scan_parquet(p) for p in parts], how="diagonal_relaxed")
+        lf = pl.concat([pl.scan_parquet(p, glob=False) for p in parts], how="diagonal_relaxed")
         lf.sink_parquet(out_path)
         return n
     finally:
@@ -220,7 +228,7 @@ def open_result(parquet_path, rows, title):
             doc = DiskDocument.open(parquet_path)
             doc.path = None
         else:
-            doc = Document(pl.read_parquet(parquet_path), title=title)
+            doc = Document(pl.read_parquet(parquet_path, glob=False), title=title)
         doc.title = title
         return doc
     finally:
@@ -247,8 +255,8 @@ def _raw_path(spec):
     return os.path.join(cache_dir(), f"dbraw-{h}.parquet")
 
 
-def _sql_literal(v):
-    import datetime as _dt
+def _sql_literal(v, engine=""):
+    """A value for a query. Moments keep the parts of a second: without them the newest rows would come again."""
     if v is None:
         return None
     if isinstance(v, bool):
@@ -256,10 +264,16 @@ def _sql_literal(v):
     if isinstance(v, (int, float)):
         return repr(v)
     if isinstance(v, _dt.datetime):
-        return "'" + v.strftime("%Y-%m-%d %H:%M:%S") + "'"
+        if engine == "mssql":                 # (its old datetime type does not take a text with 6 decimals)
+            return f"CAST('{v.isoformat()}' AS {'datetimeoffset' if v.tzinfo else 'datetime2'})"
+        if engine == "odbc":                  # what every ODBC driver understands
+            return "{ts '" + v.replace(tzinfo=None).isoformat(" ", "milliseconds") + "'}"
+        return "'" + v.isoformat(" ") + "'"
     if isinstance(v, _dt.date):
-        return "'" + v.isoformat() + "'"
-    return "'" + str(v).replace("'", "''") + "'"
+        return f"CAST('{v.isoformat()}' AS date)" if engine == "mssql" else \
+            "{d '" + v.isoformat() + "'}" if engine == "odbc" else "'" + v.isoformat() + "'"
+    text = str(v).replace("'", "''")
+    return "'" + (text.replace("\\", "\\\\") if engine == "mysql" else text) + "'"
 
 
 def _incremental(spec, con, engine, path, progress, cancelled):
@@ -267,19 +281,26 @@ def _incremental(spec, con, engine, path, progress, cancelled):
     added to the rows kept from before. (Rows changed in place are seen by a full refresh: clear the column.)"""
     col = spec["incremental"].strip()
     raw = _raw_path(spec)
-    old = pl.scan_parquet(raw) if os.path.exists(raw) else None
+    old = pl.scan_parquet(raw, glob=False) if os.path.exists(raw) else None
     q = clean(spec["query"])
     last = None
     if old is not None and col in old.collect_schema().names():
         last = old.select(pl.col(col).max()).collect().item()
     if last is not None:
-        qc = quote(col, engine) if engine != "odbc" else col
-        q = f"SELECT * FROM ({q}) gigarow_new WHERE {qc} > {_sql_literal(last)}"
+        from getdata import odbc_dialect
+        qc = quote(col, engine, True) if engine != "odbc" else col if re.fullmatch(r"\w+", col) else \
+            quote(col, odbc_dialect(spec["conn"]), True)
+        q = f"SELECT * FROM ({q}) gigarow_new WHERE {qc} > {_sql_literal(last, engine)}"
     cols, it = _batches(con, engine, q)
     new_part = _result_path()
     try:
         n_new = stream_to_parquet(cols, it, new_part, progress, cancelled)
-        parts = ([old] if old is not None else []) + [pl.scan_parquet(new_part)]
+        new = pl.scan_parquet(new_part, glob=False)
+        if isinstance(last, _dt.date) and new.collect_schema().get(col) == old.collect_schema()[col]:
+            # the server can keep moments more finely than they are sent: the rows of `last` itself come again
+            new = new.filter((pl.col(col) > last).fill_null(True))
+            n_new = new.select(pl.len()).collect().item()
+        parts = ([old] if old is not None else []) + [new]
         pl.concat(parts, how="diagonal_relaxed").sink_parquet(path)
     finally:
         try:
@@ -290,7 +311,7 @@ def _incremental(spec, con, engine, path, progress, cancelled):
     tmp = raw + ".tmp"
     shutil.copyfile(path, tmp)
     os.replace(tmp, raw)
-    rows = pl.scan_parquet(path).select(pl.len()).collect().item()
+    rows = pl.scan_parquet(path, glob=False).select(pl.len()).collect().item()
     return rows, n_new
 
 
@@ -301,8 +322,8 @@ def load_doc(spec: dict, password=None, progress=None, cancelled=None):
     try:
         if spec["kind"] == "odbc":
             import pyodbc
-            cs = spec["conn"] + (f";PWD={password}" if password else "")
-            con = pyodbc.connect(cs, timeout=15, autocommit=True)
+            from getdata import with_password
+            con = pyodbc.connect(with_password(spec["conn"], password), timeout=15, autocommit=True)
             engine = "odbc"
         else:
             con = connect(spec, password)
@@ -343,6 +364,8 @@ def describe(spec: dict) -> str:
 
 def needs_password(spec: dict) -> bool:
     if spec.get("kind") == "odbc":
+        if "asks" in spec:
+            return bool(spec["asks"])
         c = spec["conn"].lower()
         return "trusted_connection=yes" not in c and "dsn=" not in c
     return spec.get("kind") == "db"
@@ -397,11 +420,17 @@ def fetch_cloud(url: str, progress=None) -> str:
             lf = pl.scan_parquet(u, storage_options=opts or None)
         elif low.endswith((".csv", ".tsv", ".txt", ".csv.gz")):
             sep = "\t" if low.endswith(".tsv") else ","
-            lf = pl.scan_csv(u, separator=sep, storage_options=opts or None, infer_schema_length=10000)
+            lf = None
+            kw = dict(separator=sep, storage_options=opts or None)
+            schema = dict(pl.scan_csv(u, infer_schema_length=10000, **kw).collect_schema())
         else:
             raise DbError("Give the address of a .csv, .tsv or .parquet file (or a folder of Parquet files "
                           "ending in /*.parquet).")
-        lf.sink_parquet(out)
+        if lf is None:
+            from engine import read_exact
+            read_exact(lambda s: pl.scan_csv(u, schema=s, **kw), schema, lambda x: x.sink_parquet(out))
+        else:
+            lf.sink_parquet(out)
     except DbError:
         os.remove(out)
         raise

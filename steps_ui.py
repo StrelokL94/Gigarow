@@ -27,10 +27,14 @@ PREVIEW_ROWS = 300
 
 
 # ------------------------------------------------------------------ generic field editor
+def _plain_list(text):
+    return [x.strip() for x in text.split(",") if x.strip()]
+
+
 def _to_text(v):
     if isinstance(v, bool):
         return "true" if v else "false"
-    if isinstance(v, list) and all(isinstance(x, str) for x in v):
+    if isinstance(v, list) and all(isinstance(x, str) for x in v) and _plain_list(", ".join(v)) == v:
         return ", ".join(v)
     if isinstance(v, (list, dict)):
         return json.dumps(v, ensure_ascii=False)
@@ -42,11 +46,21 @@ def _from_text(text, like):
     if isinstance(like, bool):
         return t.lower() in ("true", "yes", "1", "y")
     if isinstance(like, int) and not isinstance(like, bool):
-        return int(float(t))
+        try:
+            return int(t)                     # (exact for long numbers too)
+        except ValueError:
+            return int(float(t))
     if isinstance(like, float):
         return float(t)
     if isinstance(like, list) and all(isinstance(x, str) for x in like):
-        return [x.strip() for x in t.split(",") if x.strip()]
+        if t.startswith("["):                 # names with a comma are shown as ["Last, First", "Age"]
+            try:
+                names = json.loads(t)
+                if isinstance(names, list) and all(isinstance(x, str) for x in names):
+                    return names
+            except ValueError:
+                pass
+        return _plain_list(t)
     if isinstance(like, (list, dict)):
         return json.loads(t)
     if like is None:

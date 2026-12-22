@@ -165,7 +165,7 @@ def load_source(spec, password=None, large=None, title=None, want=None):
             from largefile import DiskDocument
             doc = DiskDocument.open(r["path"], LoadOptions(**r.get("opts", {})) if k == "csv" else None)
         elif k == "parquet":
-            doc = Document(pl.read_parquet(r["path"]), title=os.path.basename(r["path"]))
+            doc = Document(pl.read_parquet(r["path"], glob=False), title=os.path.basename(r["path"]))
         else:
             doc = Document(G.read_table(r["path"], LoadOptions(**r.get("opts", {})))[0],
                            title=os.path.basename(r["path"]))
@@ -187,7 +187,7 @@ def load_source(spec, password=None, large=None, title=None, want=None):
         doc = dbsource.load_doc(r, password)
     elif k == "cloud":
         local = dbsource.fetch_cloud(r["url"])
-        n = pl.scan_parquet(local).select(pl.len()).collect().item()
+        n = pl.scan_parquet(local, glob=False).select(pl.len()).collect().item()
         doc = dbsource.open_result(local, n, r.get("title", "cloud"))
     elif k == "web" and large:
         path, kind = G.fetch_url(r["url"])
@@ -227,7 +227,7 @@ def preview_source(spec, password=None, n=500) -> pl.DataFrame:
     if k == "csv":
         return G.read_table(r["path"], LoadOptions(**r.get("opts", {})), n_rows=n)[0]
     if k == "parquet":
-        return pl.scan_parquet(r["path"]).head(n).collect()
+        return pl.scan_parquet(r["path"], glob=False).head(n).collect()
     if k == "folder":
         files = G.folder_files(r["folder"], r.get("ftype", "csv"), r.get("recursive", False))
         return G.combine_folder(files[:20], r.get("ftype", "csv"), LoadOptions(**r.get("opts", {})),
@@ -239,9 +239,12 @@ def preview_source(spec, password=None, n=500) -> pl.DataFrame:
         u = r["url"]
         opts = dbsource.cloud_options(u) or None
         low = u.lower()
-        lf = pl.scan_parquet(u, storage_options=opts) if low.endswith((".parquet", ".pq", "*")) else \
-            pl.scan_csv(u, storage_options=opts)
-        return lf.head(n).collect()
+        if low.endswith((".parquet", ".pq", "*")):
+            return pl.scan_parquet(u, storage_options=opts).head(n).collect()
+        from engine import read_exact
+        kw = dict(storage_options=opts, separator="\t" if low.split("?")[0].endswith(".tsv") else ",")
+        schema = dict(pl.scan_csv(u, infer_schema_length=10000, **kw).collect_schema())
+        return read_exact(lambda s: pl.scan_csv(u, schema=s, **kw).head(n), schema, lambda x: x.collect())
     if k == "sheet":
         return _sheet_frame(r["sheet"]).head(n).collect()
     if k == "append":

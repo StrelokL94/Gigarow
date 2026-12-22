@@ -7,6 +7,7 @@ Passwords are never stored: a database refresh asks for it again.
 """
 from __future__ import annotations
 
+import dataclasses
 import glob
 import io
 import os
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import urllib.parse
 import urllib.request
+from html import escape
 from html.parser import HTMLParser
 
 import polars as pl
@@ -26,7 +28,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDialogButtonBox, 
                                QPlainTextEdit, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from engine import Document, LoadOptions, fmt_value, read_table
+from engine import Document, LoadOptions, bytes_text, fmt_value, read_table
 from i18n import tr
 
 PREVIEW_ROWS = 200
@@ -38,18 +40,46 @@ JSON_EXT = (".json", ".jsonl", ".ndjson")
 
 # ================================================================== loaders (no GUI; used by Refresh and tests)
 def read_json(path: str) -> pl.DataFrame:
-    if path.lower().endswith((".jsonl", ".ndjson")):
-        return pl.read_ndjson(path)
+    """The records of a JSON file. The types are settled over all records, not only the first ones."""
+    lines = path.lower().endswith((".jsonl", ".ndjson"))
     try:
-        df = pl.read_json(path)
-    except Exception:  # noqa: BLE001
-        return pl.read_ndjson(path)
+        if lines:
+            return pl.read_ndjson(path, infer_schema_length=None)
+        try:
+            df = pl.read_json(path, infer_schema_length=None)
+        except Exception:  # noqa: BLE001
+            return pl.read_ndjson(path, infer_schema_length=None)
+    except Exception:  # noqa: BLE001  (a value that is a number here and a list or record there)
+        return _json_any(path)
     # {"data": [...]} style: use the first list of records
     if df.height == 1 and any(isinstance(dt, pl.List) for dt in df.dtypes):
         for c, dt in zip(df.columns, df.dtypes):
             if isinstance(dt, pl.List) and isinstance(dt.inner, pl.Struct):
                 return df.select(pl.col(c).explode()).unnest(c)
     return df
+
+
+def _json_any(path: str) -> pl.DataFrame:
+    """JSON that does not fit into columns of one type: read record by record, nested values as text."""
+    import json
+    with open(path, "rb") as f:
+        raw = f.read()
+    text = raw.decode(json.detect_encoding(raw), errors="replace").lstrip("\ufeff")
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list) and v and all(isinstance(x, dict) for x in v)),
+                    [data])
+    if not isinstance(data, list):
+        data = [data]
+    rows = [r if isinstance(r, dict) else {"value": r} for r in data]
+    cols = list(dict.fromkeys(k for r in rows for k in r))
+
+    def plain(v):
+        return json.dumps(v, ensure_ascii=False) if isinstance(v, (dict, list)) else v
+    return _frame(cols, [[plain(r.get(c)) for c in cols] for r in rows])
 
 
 def flatten(df: pl.DataFrame) -> pl.DataFrame:
@@ -94,7 +124,8 @@ def excel_sheets(path: str) -> list[str]:
 
 def read_excel_sheet(path: str, sheet: str, n_rows: int | None = None) -> pl.DataFrame:
     with _XL_LOCK:
-        return _excel_reader(path).load_sheet(sheet, n_rows=n_rows).to_polars()
+        from excel_io import load_sheet
+        return load_sheet(_excel_reader(path), sheet, n_rows)
 
 
 def forget_excel():
@@ -104,33 +135,33 @@ def forget_excel():
 
 def folder_files(folder: str, kind: str = "csv", recursive: bool = False) -> list[str]:
     ext = {"csv": TEXT_EXT, "parquet": PARQUET_EXT, "excel": EXCEL_EXT, "json": JSON_EXT}[kind]
-    pattern = os.path.join(folder, "**", "*") if recursive else os.path.join(folder, "*")
-    files = [f for f in glob.glob(pattern, recursive=recursive) if os.path.isfile(f) and f.lower().endswith(ext)]
+    root = glob.escape(folder)                    # (a folder can be called "Data [2024]")
+    pattern = os.path.join(root, "**", "*") if recursive else os.path.join(root, "*")
+    files = [f for f in glob.glob(pattern, recursive=recursive) if os.path.isfile(f) and f.lower().endswith(ext)
+             and not os.path.basename(f).startswith("~$")]          # (the mark of a workbook that is open in Excel)
     return sorted(files, key=lambda f: f.lower())
 
 
 def resolve_folder_opts(files, opts=None):
-    """One delimiter / encoding for the whole folder. 'Automatic' is decided once (majority vote over the
-    first files) instead of per file, so every file is read the same way as the preview."""
-    import dataclasses
+    """One delimiter for the whole folder. 'Automatic' is decided once (majority vote over the first files) instead
+    of per file, so every file is split the same way as the preview. The encoding stays automatic: a folder can mix
+    UTF-8 and Windows files, and each one can be recognised on its own."""
     from collections import Counter
     from engine import _sample, detect_encoding, sniff_delimiter
     opts = opts or LoadOptions()
-    if opts.separator and opts.encoding:
+    if opts.separator:
         return opts
-    seps, encs = Counter(), Counter()
+    seps = Counter()
     for f in files[:5]:
         try:
             if f.lower().endswith((".parquet", ".pq")):
                 continue
             raw = _sample(f, 1 << 18)
             enc = opts.encoding or detect_encoding(raw)
-            encs[enc] += 1
             seps[sniff_delimiter(raw.decode("utf-8" if "utf8" in enc else enc, errors="replace"))] += 1
         except Exception:  # noqa: BLE001
             continue
-    return dataclasses.replace(opts, separator=opts.separator or (seps.most_common(1)[0][0] if seps else None),
-                               encoding=opts.encoding or (encs.most_common(1)[0][0] if encs else None))
+    return dataclasses.replace(opts, separator=seps.most_common(1)[0][0] if seps else None)
 
 
 def file_header(path, kind, opts=None):
@@ -145,11 +176,10 @@ def file_header(path, kind, opts=None):
     raw = _sample(path, 1 << 16)
     enc = opts.encoding or detect_encoding(raw)
     text = raw.decode("utf-8" if "utf8" in enc else enc, errors="replace").lstrip("\ufeff")
-    line = text.split("\n", 1)[0].rstrip("\r")
+    first = next(csv.reader(io.StringIO(text, newline=""), delimiter=opts.separator or ","), [])
     if not opts.has_header:
-        n = len(next(csv.reader([line], delimiter=opts.separator or ",")))
-        return [f"column_{i + 1}" for i in range(n)]
-    return next(csv.reader([line], delimiter=opts.separator or ","))
+        return [f"column_{i + 1}" for i in range(len(first))]
+    return first
 
 
 def scan_layouts(files, kind="csv", opts=None):
@@ -171,13 +201,74 @@ def scan_layouts(files, kind="csv", opts=None):
     return out
 
 
+def _without_blank(df):
+    """Without the unnamed empty column that a delimiter at the end of every line makes."""
+    names = df.collect_schema().names()
+    blank = [c for c in names if not c.strip()]
+    return df.drop(blank) if blank else df
+
+
+def _by_position(names, template) -> dict:
+    """{name: new name}: the first columns are called like those of the first file."""
+    k = min(len(template), len(names))
+    new, seen = list(template[:k]), set(template[:k])
+    for c in names[k:]:
+        n, i = c, 2
+        while n in seen:
+            n, i = f"{c}_{i}", i + 1
+        seen.add(n)
+        new.append(n)
+    return {a: b for a, b in zip(names, new) if a != b}
+
+
+def _other_date_order(infos, opts) -> dict:
+    """The files of a folder are written the same way: when 03/04/2024 could be read both ways in one file, and the
+    dates of another one tell which it is, both are read like that. {number of the file: how to read it}."""
+    votes = {}
+    for info in infos:
+        for c, (first, sure) in (info.get("dates") or {}).items():
+            if sure:
+                votes.setdefault(c, set()).add(first)
+    out = {}
+    if opts.day_first is None:
+        for i, info in enumerate(infos):
+            for c, (first, sure) in (info.get("dates") or {}).items():
+                if not sure and votes.get(c) == {not first}:
+                    out[i] = dataclasses.replace(opts, day_first=not first)
+    return out
+
+
+def _as_in_the_others(tables, by_position, texts):
+    """Before tables read from text files are put together: a column that is empty in one file gets the type it has in
+    the others, and one that is text in one file is taken as it is written in all of them (1.50 stays 1.50, and
+    03/04/2024 does not become 2024-04-03). texts(i): table i, all read as text. Changes the list."""
+    empty, kinds = [], []
+    for t in tables:
+        sch = t.collect_schema()
+        strings = [c for c, ty in sch.items() if ty == pl.String]
+        n = t.lazy().select([pl.col(c).is_not_null().any().alias(c) for c in strings]).collect().row(0) if strings else ()
+        none = {c for c, some in zip(strings, n) if not some}
+        empty.append(none)
+        kinds.append({(j if by_position else c): (c, "none" if c in none else "text" if ty == pl.String else "typed")
+                      for j, (c, ty) in enumerate(sch.items())})
+    mixed = {k for k in {k for ks in kinds for k in ks}
+             if {"text", "typed"} <= {ks[k][1] for ks in kinds if k in ks}}
+    for i, t in enumerate(tables):
+        again = [c for k, (c, kind) in kinds[i].items() if k in mixed and kind == "typed"]
+        if again:
+            other = texts(i)
+            again = [c for c in again if c in other.collect_schema().names()]
+            t = pl.concat([t.drop(again), other.select(again)], how="horizontal").select(t.collect_schema().names())
+        if empty[i]:
+            t = t.with_columns(pl.lit(None).alias(c) for c in empty[i])
+        tables[i] = t
+
+
 def _read_one(path, kind, opts, n_rows=None):
     if kind == "csv":
-        df = read_table(path, opts, n_rows=n_rows)[0]
-        blank = [c for c in df.columns if not c.strip()]     # trailing delimiter -> unnamed empty column
-        return df.drop(blank) if blank else df
+        return _without_blank(read_table(path, opts, n_rows=n_rows)[0])
     if kind == "parquet":
-        return pl.read_parquet(path, n_rows=n_rows)
+        return pl.read_parquet(path, n_rows=n_rows, glob=False)
     if kind == "excel":
         return read_excel_sheet(path, excel_sheets(path)[0], n_rows)
     df = flatten(read_json(path))
@@ -190,15 +281,29 @@ def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None, by_
     by_position: columns are matched by position and named like the first file (headers may differ)."""
     frames = []
     template = None
+    limit = rows_per_file or n_rows
     if kind == "csv":
         opts = resolve_folder_opts(files, opts)
-    for f in files:
-        df = _read_one(f, kind, opts, rows_per_file or n_rows)
+        used, tables, infos, n = [], [], [], 0
+        for f in files:
+            df, info = read_table(f, opts, n_rows=limit)
+            used.append(f)
+            tables.append(_without_blank(df))
+            infos.append(info)
+            n += df.height
+            if n_rows and n >= n_rows:
+                break
+        files = used
+        for i, o in _other_date_order(infos, opts).items():
+            tables[i] = _without_blank(read_table(files[i], o, n_rows=limit)[0])
+        _as_in_the_others(tables, by_position, lambda i: read_table(
+            files[i], dataclasses.replace(opts, all_text=True), n_rows=limit)[0])
+    for i, f in enumerate(files):
+        df = tables[i] if kind == "csv" else _read_one(f, kind, opts, limit)
         if by_position:
             if template is None:
                 template = list(df.columns)
-            k = min(len(template), df.width)
-            df = df.rename(dict(zip(df.columns[:k], template[:k]))) if df.columns[:k] != template[:k] else df
+            df = df.rename(_by_position(df.columns, template))
         if add_name:
             df = df.with_columns(pl.lit(os.path.basename(f)).alias("Source.Name"))
             df = df.select(["Source.Name"] + [c for c in df.columns if c != "Source.Name"])
@@ -211,6 +316,7 @@ def combine_folder(files, kind="csv", opts=None, add_name=True, n_rows=None, by_
         out = pl.concat(frames, how="diagonal_relaxed")
     except Exception:  # noqa: BLE001  (incompatible types: fall back to text)
         out = pl.concat([fr.cast(pl.String) for fr in frames], how="diagonal")
+    out = out.with_columns(pl.col(c).cast(pl.String) for c, t in out.schema.items() if t == pl.Null)
     return out.head(n_rows) if n_rows else out
 
 
@@ -221,24 +327,26 @@ def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_positio
     from engine import RID
     scans = []
     template = None
+
+    def converted(f, o):
+        cache, info = convert_to_cache(f, o)
+        return _without_blank(pl.scan_parquet(cache, glob=False).drop(RID)), info
     if kind == "csv":
         opts = resolve_folder_opts(files, opts)
-    for f in files:
-        if kind in ("csv", "parquet"):
-            cache, _info = convert_to_cache(f, opts if kind == "csv" else None)
-            lf = pl.scan_parquet(cache).drop(RID)
-            blank = [c for c in lf.collect_schema().names() if not c.strip()]
-            if blank:
-                lf = lf.drop(blank)
-        else:
-            lf = _read_one(f, kind, None).lazy()
+        got = [converted(f, opts) for f in files]
+        tables = [t for t, _info in got]
+        for i, o in _other_date_order([info for _t, info in got], opts).items():
+            tables[i] = converted(files[i], o)[0]
+        _as_in_the_others(tables, by_position, lambda i: converted(
+            files[i], dataclasses.replace(opts, all_text=True))[0])
+    for i, f in enumerate(files):
+        lf = tables[i] if kind == "csv" else converted(f, None)[0] if kind == "parquet" else \
+            _read_one(f, kind, None).lazy()
         if by_position:
             names = lf.collect_schema().names()
             if template is None:
                 template = list(names)
-            k = min(len(template), len(names))
-            if names[:k] != template[:k]:
-                lf = lf.rename(dict(zip(names[:k], template[:k])))
+            lf = lf.rename(_by_position(names, template))
         if add_name:
             lf = lf.with_columns(pl.lit(os.path.basename(f)).alias("Source.Name"))
         scans.append(lf)
@@ -247,6 +355,8 @@ def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_positio
     if add_name:
         names = combined.collect_schema().names()
         combined = combined.select(["Source.Name"] + [c for c in names if c != "Source.Name"])
+    combined = combined.with_columns(pl.col(c).cast(pl.String) for c, t in combined.collect_schema().items()
+                                     if t == pl.Null)
     # one pass: the combined rows are written once, already numbered (no second conversion); unchanged files
     # come from their cached copies, so a refresh only reads the files that are new or changed
     combined.with_row_index(RID).sink_parquet(out, row_group_size=ROW_GROUP)
@@ -256,85 +366,175 @@ def combine_folder_large(files, kind="csv", add_name=True, opts=None, by_positio
 
 
 class _Tables(HTMLParser):
-    """Collects the <table> elements of a web page as lists of rows."""
+    """Collects the <table> elements of a web page as lists of rows. </td> and </tr> may be missing (they are optional
+    in HTML), a cell over several rows is repeated in each of them, and a table inside a cell is a table of its own."""
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.tables, self._stack, self._cell, self._row = [], [], None, None
-        self.captions = []
+        self.tables, self._stack, self._skip = [], [], False
 
     def handle_starttag(self, tag, attrs):
         if tag == "table":
-            self._stack.append({"rows": [], "caption": ""})
-        elif not self._stack:
+            self._stack.append({"rows": [], "caption": "", "row": None, "cell": None, "title": None, "down": {}})
             return
-        elif tag == "tr":
-            self._row = []
-        elif tag in ("td", "th"):
-            self._cell = []
-            self._span = int(dict(attrs).get("colspan", "1") or 1) if str(dict(attrs).get("colspan", "1")).isdigit() else 1
-        elif tag == "caption":
-            self._cell = []
-        elif tag == "br" and self._cell is not None:
-            self._cell.append(" ")
-
-    def handle_data(self, data):
-        if self._cell is not None:
-            self._cell.append(data)
-
-    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = True
         if not self._stack:
             return
-        if tag in ("td", "th") and self._cell is not None and self._row is not None:
-            text = re.sub(r"\s+", " ", "".join(self._cell)).strip()
-            self._row.extend([text] + [""] * (getattr(self, "_span", 1) - 1))
-            self._cell = None
-        elif tag == "caption" and self._cell is not None:
-            self._stack[-1]["caption"] = re.sub(r"\s+", " ", "".join(self._cell)).strip()
-            self._cell = None
-        elif tag == "tr" and self._row is not None:
-            if any(self._row):
-                self._stack[-1]["rows"].append(self._row)
-            self._row = None
+        t = self._stack[-1]
+        if tag in ("tr", "thead", "tbody", "tfoot"):
+            self._end_row(t)
+            if tag == "tr":
+                t["row"] = []
+            else:
+                t["down"] = {}
+        elif tag in ("td", "th"):
+            self._end_cell(t)
+            if t["row"] is None:
+                t["row"] = []
+            a = dict(attrs)
+
+            def span(name, most):
+                v = (a.get(name) or "1").strip()
+                n = int(v) if v.isdecimal() else 1
+                return most if name == "rowspan" and n == 0 else max(1, min(n, most))
+            t["cell"], t["span"] = [], (span("colspan", 1000), span("rowspan", 65534))
+        elif tag == "caption":
+            t["title"] = []
+        elif tag in ("br", "p", "div", "li"):
+            self.handle_data(" ")
+
+    def handle_data(self, data):
+        if self._stack and not self._skip:
+            t = self._stack[-1]
+            into = t["cell"] if t["cell"] is not None else t["title"]
+            if into is not None:
+                into.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self._skip = False
+        if not self._stack:
+            return
+        t = self._stack[-1]
+        if tag in ("td", "th"):
+            self._end_cell(t)
+        elif tag == "caption" and t["title"] is not None:
+            t["caption"], t["title"] = self._text(t["title"]), None
+        elif tag in ("tr", "thead", "tbody", "tfoot"):
+            self._end_row(t)
         elif tag == "table":
-            t = self._stack.pop()
+            self._end_row(t)
+            self._stack.pop()
             if len(t["rows"]) >= 2:
                 self.tables.append(t)
 
+    def close(self):
+        super().close()
+        while self._stack:                            # a page that was cut off
+            self.handle_endtag("table")
+
+    @staticmethod
+    def _text(parts):
+        return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+    @staticmethod
+    def _from_above(t):
+        while len(t["row"]) in t["down"]:
+            i = len(t["row"])
+            text, left = t["down"].pop(i)
+            t["row"].append(text)
+            if left > 1:
+                t["next"][i] = (text, left - 1)
+
+    def _end_cell(self, t):
+        if t["cell"] is None:
+            return
+        text, (wide, high) = self._text(t["cell"]), t["span"]
+        t["cell"] = None
+        t.setdefault("next", {})
+        self._from_above(t)
+        for k in range(wide):
+            if high > 1:
+                t["next"][len(t["row"])] = ("" if k else text, high - 1)
+            t["row"].append("" if k else text)
+
+    def _end_row(self, t):
+        self._end_cell(t)
+        if t["row"] is None:
+            return
+        t.setdefault("next", {})
+        for i in sorted(t["down"]):                   # cells from above at the end of the row
+            if i in t["down"] and i >= len(t["row"]):
+                t["row"] += [""] * (i - len(t["row"]))
+                self._from_above(t)
+        if any(t["row"]):
+            t["rows"].append(t["row"])
+        t["down"], t["next"], t["row"] = t["next"], {}, None
+
+
+def _table_from_text(data: str, sep: str) -> pl.DataFrame:
+    """A small table (clipboard, web page), read with the same care as a file: dates, codes like 01234, long rows."""
+    fd, path = tempfile.mkstemp(prefix="gigarow-", suffix=".csv")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data.encode("utf-8", errors="replace"))
+        return read_table(path, LoadOptions(separator=sep, encoding="utf8-lossy"))[0]
+    finally:
+        _rm(path)
+
+
+def _unique(names) -> list[str]:
+    """Id, Id -> Id, Id_1 (no table can have two columns of the same name)."""
+    out, seen = [], set()
+    for i, c in enumerate(names):
+        c = str(c) if c else f"Column{i + 1}"
+        n, k = c, 1
+        while n in seen:
+            n, k = f"{c}_{k}", k + 1
+        seen.add(n)
+        out.append(n)
+    return out
+
 
 def _rows_to_frame(rows) -> pl.DataFrame:
-    width = max(len(r) for r in rows)
-    header, seen = [], {}
-    for i, h in enumerate(rows[0] + [""] * (width - len(rows[0]))):
-        h = h or f"Column{i + 1}"
-        if h in seen:
-            seen[h] += 1
-            h = f"{h}_{seen[h]}"
-        else:
-            seen[h] = 0
-        header.append(h)
-    buf = io.StringIO()
     import csv
-    w = csv.writer(buf)
-    w.writerow(header)
+    width = max(len(r) for r in rows)
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\n")
+    w.writerow(_unique(rows[0] + [""] * (width - len(rows[0]))))
     for r in rows[1:]:
         w.writerow(r + [""] * (width - len(r)))
-    return pl.read_csv(io.BytesIO(buf.getvalue().encode()), infer_schema_length=10000, try_parse_dates=True,
-                       truncate_ragged_lines=True)
+    return _table_from_text(buf.getvalue(), ",")
 
 
 def html_tables(html: str) -> list[tuple[str, pl.DataFrame]]:
     p = _Tables()
     p.feed(html)
-    out = []
+    p.close()
+    out, seen = [], set()
     for i, t in enumerate(p.tables, 1):
         try:
             df = _rows_to_frame(t["rows"])
         except Exception:  # noqa: BLE001
             continue
         name = t["caption"] or f"Table {i}"
+        if name in seen:
+            name = f"{name} ({i})"
+        seen.add(name)
         out.append((f"{name}  ({df.height:,} × {df.width})", df))
     return out
+
+
+def _same_table(tables, name) -> pl.DataFrame:
+    """The table with this name; its number of rows, which is part of the name, may have changed since."""
+    if not name:
+        return tables[0][1]
+    for same in (lambda n: n, lambda n: n.rsplit("  (", 1)[0]):
+        for n, df in tables:
+            if same(n) == same(name):
+                return df
+    raise ValueError(f"The table “{name.rsplit('  (', 1)[0]}” is no longer on that web page.")
 
 
 def fetch_url(url: str) -> tuple[str, str]:
@@ -346,15 +546,20 @@ def fetch_url(url: str) -> tuple[str, str]:
         ctype = (r.headers.get("Content-Type") or "").lower()
         name = os.path.basename(urllib.parse.urlparse(r.geturl()).path) or "download"
         ext = os.path.splitext(name)[1].lower()
-        kind = ("excel" if ext in EXCEL_EXT or "spreadsheet" in ctype or "excel" in ctype else
-                "parquet" if ext in PARQUET_EXT or "parquet" in ctype else
-                "json" if ext in JSON_EXT or "json" in ctype else
-                "csv" if ext in TEXT_EXT or "csv" in ctype or "text/plain" in ctype or "tab-separated" in ctype else
-                "html")
+        first = r.read(1 << 16)
+        by_name = next((k for k, e in (("excel", EXCEL_EXT), ("parquet", PARQUET_EXT), ("json", JSON_EXT),
+                                       ("csv", TEXT_EXT)) if ext in e), None)
+        page = first.lstrip(b"\xef\xbb\xbf \t\r\n")[:1] == b"<"
+        kind = ("excel" if first[:4] in (b"PK\x03\x04", b"\xd0\xcf\x11\xe0") else      # (what is in it counts most)
+                "parquet" if first[:4] == b"PAR1" else
+                by_name if by_name in ("csv", "json") and not page else
+                "html" if page or "html" in ctype else
+                "json" if "json" in ctype else "csv")
         suffix = {"excel": ext if ext in EXCEL_EXT else ".xlsx", "parquet": ".parquet", "json": ".json",
                   "csv": ext if ext in TEXT_EXT else ".csv", "html": ".html"}[kind]
         fd, path = tempfile.mkstemp(prefix="gigarow-web-", suffix=suffix)
         with os.fdopen(fd, "wb") as f:
+            f.write(first)
             while True:
                 chunk = r.read(1 << 20)
                 if not chunk:
@@ -364,9 +569,14 @@ def fetch_url(url: str) -> tuple[str, str]:
 
 
 def read_html_file(path: str):
-    raw = open(path, "rb").read()
+    with open(path, "rb") as f:
+        raw = f.read()
     m = re.search(rb'charset=["\']?([\w-]+)', raw[:4000])
-    return html_tables(raw.decode(m.group(1).decode() if m else "utf-8", errors="replace"))
+    try:
+        text = raw.decode(m.group(1).decode() if m else "utf-8", errors="replace" if m else "strict")
+    except (LookupError, UnicodeDecodeError):          # a name nobody knows, or no name and not UTF-8
+        text = raw.decode("windows-1252", errors="replace")
+    return html_tables(text)
 
 
 def parse_clipboard(text: str) -> pl.DataFrame:
@@ -374,14 +584,22 @@ def parse_clipboard(text: str) -> pl.DataFrame:
     if not text:
         raise ValueError(tr("The clipboard is empty."))
     sep = "\t" if "\t" in text.split("\n", 1)[0] else ("," if "," in text.split("\n", 1)[0] else "\t")
-    return pl.read_csv(io.BytesIO(text.encode()), separator=sep, infer_schema_length=10000, try_parse_dates=True,
-                       truncate_ragged_lines=True)
+    return _table_from_text(text, sep)
 
 
 # ---- databases
-def sqlite_tables(path: str) -> list[str]:
+def _sqlite(path: str):
+    """The database, opened for reading only. (In an address # ? % have a meaning of their own.)"""
     import sqlite3
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    p = os.path.abspath(path).replace("\\", "/")
+    con = sqlite3.connect("file://" + ("" if p.startswith("/") else "/") + urllib.parse.quote(p, safe="/:") + "?mode=ro",
+                          uri=True)
+    con.text_factory = lambda b: b.decode("utf-8", errors="replace")
+    return con
+
+
+def sqlite_tables(path: str) -> list[str]:
+    con = _sqlite(path)
     try:
         rows = con.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view') "
                            "AND name NOT LIKE 'sqlite_%' ORDER BY name").fetchall()
@@ -390,17 +608,18 @@ def sqlite_tables(path: str) -> list[str]:
         con.close()
 
 
-def quote_ident(name: str, dialect="sqlite") -> str:
-    if dialect == "mssql":
-        return ".".join("[" + p.replace("]", "]]") + "]" for p in name.split("."))
+def quote_ident(name: str, dialect="sqlite", column=False) -> str:
+    """dbo.My Table -> [dbo].[My Table]. A SQLite table and a column have no schema: their dots are part of the name."""
+    parts = [name] if column or dialect == "sqlite" else name.split(".")
+    if dialect in ("mssql", "access"):
+        return ".".join("[" + p.replace("]", "]]") + "]" for p in parts)
     if dialect == "mysql":
-        return ".".join("`" + p.replace("`", "``") + "`" for p in name.split("."))
-    return ".".join('"' + p.replace('"', '""') + '"' for p in name.split("."))
+        return ".".join("`" + p.replace("`", "``") + "`" for p in parts)
+    return ".".join('"' + p.replace('"', '""') + '"' for p in parts)
 
 
 def read_sqlite(path: str, query: str, n_rows: int | None = None) -> pl.DataFrame:
-    import sqlite3
-    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+    con = _sqlite(path)
     try:
         cur = con.execute(query)
         cols = [d[0] for d in cur.description]
@@ -411,21 +630,46 @@ def read_sqlite(path: str, query: str, n_rows: int | None = None) -> pl.DataFram
 
 
 def _frame(cols, rows) -> pl.DataFrame:
-    cols = [c or f"Column{i + 1}" for i, c in enumerate(cols)]
+    """Rows as a database gives them -> a table. No value may get lost: what does not fit one type becomes text."""
+    cols = _unique(cols)
     if not rows:
         return pl.DataFrame({c: [] for c in cols})
-    data = list(zip(*[tuple(r) for r in rows]))
-    series = []
-    for c, vals in zip(cols, data):
-        vals = [float(v) if v.__class__.__name__ == "Decimal" else v for v in vals]
+    return pl.DataFrame([_series(c, list(vals)) for c, vals in zip(cols, zip(*[tuple(r) for r in rows]))])
+
+
+def _series(name, vals) -> pl.Series:
+    import datetime as dt
+    import json
+    from decimal import Decimal
+    kinds = {type(v) for v in vals if v is not None}
+
+    def text(v):
+        if v is None or isinstance(v, str):
+            return v
+        if isinstance(v, (bytes, bytearray, memoryview)):
+            return bytes_text(v)
+        if isinstance(v, (list, tuple, dict)):        # arrays and JSON of PostgreSQL
+            return json.dumps(v, ensure_ascii=False, default=str)
+        if isinstance(v, dt.timedelta):               # MySQL's TIME
+            s = abs(v) // dt.timedelta(seconds=1)
+            return f"{'-' if v < dt.timedelta(0) else ''}{s // 3600:02}:{s // 60 % 60:02}:{s % 60:02}"
+        return str(v)
+    if kinds == {dt.timedelta} and all(v is None or dt.timedelta(0) <= v < dt.timedelta(days=1) for v in vals):
+        vals, kinds = [v if v is None else (dt.datetime.min + v).time() for v in vals], {dt.time}
+    if Decimal in kinds and kinds <= {Decimal, int, float}:
+        if all(v is None or v == v and abs(v) != float("inf") and v == int(v) for v in vals):
+            vals = [v if v is None else int(v) for v in vals]             # NUMERIC(20, 0): long numbers stay exact
+        else:
+            vals = [float(v) if isinstance(v, Decimal) else v for v in vals]
+    if not kinds & {bytes, bytearray, memoryview, dt.timedelta, list, tuple, dict}:
         try:
-            s = pl.Series(c, vals, strict=False)
+            s = pl.Series(name, vals, strict=False)
+            if s.dtype not in (pl.Object, pl.Int128, pl.UInt64) and not (s.dtype == pl.String and kinds != {str}) and \
+                    s.null_count() == sum(v is None for v in vals):
+                return s
         except Exception:  # noqa: BLE001
-            s = pl.Series(c, [None if v is None else str(v) for v in vals], dtype=pl.String)
-        if s.dtype == pl.Object:
-            s = pl.Series(c, [None if v is None else str(v) for v in vals], dtype=pl.String)
-        series.append(s)
-    return pl.DataFrame(series)
+            pass
+    return pl.Series(name, [text(v) for v in vals], dtype=pl.String)
 
 
 def odbc_drivers() -> list[str]:
@@ -438,7 +682,29 @@ def odbc_drivers() -> list[str]:
 
 def odbc_dialect(conn_str: str) -> str:
     s = conn_str.lower()
-    return "mssql" if "sql server" in s else "mysql" if "mysql" in s or "mariadb" in s else "ansi"
+    return "mssql" if "sql server" in s else "mysql" if "mysql" in s or "mariadb" in s else \
+        "access" if "microsoft access" in s or "microsoft excel" in s or s in ("access", "excel") else \
+        "postgres" if "postgres" in s or "psqlodbc" in s else "ansi"
+
+
+def odbc_dbms(conn_str: str) -> str:
+    """The product behind a connection, for the ones that only name a data source (DSN=Sales)."""
+    import pyodbc
+    con = pyodbc.connect(conn_str, timeout=15, autocommit=True)
+    try:
+        return str(con.getinfo(pyodbc.SQL_DBMS_NAME) or "")
+    except pyodbc.Error:
+        return ""
+    finally:
+        con.close()
+
+
+def with_password(conn: str, password) -> str:
+    if not password:
+        return conn
+    if re.search(r"[;{}]|^\s|\s$", password):            # (a ; would end the password)
+        password = "{" + password.replace("}", "}}") + "}"
+    return f"{conn};PWD={password}"
 
 
 def odbc_tables(conn_str: str) -> list[str]:
@@ -476,7 +742,7 @@ def read_odbc(conn_str: str, query: str, n_rows: int | None = None) -> pl.DataFr
 
 
 def table_query(table: str, dialect: str) -> str:
-    return f"SELECT * FROM {quote_ident(table, 'mssql' if dialect == 'mssql' else 'mysql' if dialect == 'mysql' else 'sqlite')}"
+    return f"SELECT * FROM {quote_ident(table, dialect)}"
 
 
 def load(spec: dict, password: str | None = None):
@@ -496,8 +762,7 @@ def load(spec: dict, password: str | None = None):
     if k == "sqlite":
         return [(spec["title"], read_sqlite(spec["path"], spec["query"]))]
     if k == "odbc":
-        cs = spec["conn"] + (f";PWD={password}" if password else "")
-        return [(spec["title"], read_odbc(cs, spec["query"]))]
+        return [(spec["title"], read_odbc(with_password(spec["conn"], password), spec["query"]))]
     if k == "db":
         import dbsource
         return [(spec["title"], dbsource.read(spec, password, spec["query"]))]
@@ -505,15 +770,16 @@ def load(spec: dict, password: str | None = None):
         path, kind = fetch_url(spec["url"])
         try:
             if kind == "html":
-                tables = dict(read_html_file(path))
-                return [(spec["title"], tables[spec["table"]] if spec.get("table") in tables
-                         else next(iter(tables.values())))]
+                tables = read_html_file(path)
+                if not tables:
+                    raise ValueError("That web page has no tables.")
+                return [(spec["title"], _same_table(tables, spec.get("table")))]
             if kind == "excel":
                 return [(spec["title"], read_excel_sheet(path, excel_sheets(path)[0]))]
             if kind == "json":
                 return [(spec["title"], flatten(read_json(path)))]
             if kind == "parquet":
-                return [(spec["title"], pl.read_parquet(path))]
+                return [(spec["title"], pl.read_parquet(path, glob=False))]
             return [(spec["title"], read_table(path)[0])]
         finally:
             _rm(path)
@@ -669,7 +935,7 @@ class CsvImportDialog(_Base):
         opts = opts or LoadOptions()
         size = os.path.getsize(path)
         human = f"{size / 1e9:,.2f} GB" if size >= 1e9 else f"{size / 1e6:,.1f} MB" if size >= 1e5 else f"{size / 1e3:,.0f} KB"
-        self.v.addWidget(QLabel(f"<b>{os.path.basename(path)}</b>  ·  {human}"))
+        self.v.addWidget(QLabel(f"<b>{escape(os.path.basename(path))}</b>  ·  {human}"))
         row = QHBoxLayout()
         self.enc = QComboBox()
         for name, _ in self.ENCODINGS:
@@ -784,10 +1050,8 @@ class NavigatorDialog(_Base):
         self.finish()
         self.list.currentItemChanged.connect(self._show)
         self.search.textChanged.connect(self._filter)
-        if self.list.count():
+        if self.list.count():                 # (not ticked: then the table that is shown is loaded, see chosen())
             self.list.setCurrentRow(0)
-            if multi:
-                self.list.item(0).setCheckState(Qt.Checked)
 
     def _filter(self, t):
         for i in range(self.list.count()):
@@ -797,7 +1061,7 @@ class NavigatorDialog(_Base):
         if not it:
             return
         name = it.text()
-        self.caption.setText(f"<b>{name}</b>")
+        self.caption.setText(f"<b>{escape(str(name))}</b>")
         fn = self.preview_fn
 
         def shown(df):
@@ -838,7 +1102,7 @@ class FolderDialog(_Base):
         self.folder = folder
         self._files = None
         self._files_key = None
-        self.v.addWidget(QLabel(f"<b>{folder}</b>"))
+        self.v.addWidget(QLabel(f"<b>{escape(folder)}</b>"))
         row = QHBoxLayout()
         self.kind = QComboBox()
         self.kind.addItems([tr("Text / CSV files"), tr("Parquet files"), tr("Excel files (first sheet)"),
@@ -1042,8 +1306,10 @@ class OdbcDialog(QDialog):
         """(connection string without the password, password or None)."""
         if self.conn.text().strip():
             cs = self.conn.text().strip()
-            m = re.search(r"(?i);?\s*(pwd|password)=([^;]*)", cs)
+            m = re.search(r"(?i)(?:^|;)\s*(pwd|password)\s*=\s*(\{(?:[^}]|\}\})*\}|[^;]*)", cs)
             pwd = m.group(2) if m else None
+            if pwd and pwd[0] == "{" and pwd[-1] == "}":
+                pwd = pwd[1:-1].replace("}}", "}")
             return (cs[:m.start()] + cs[m.end():] if m else cs), pwd
         d = self.driver.currentText()
         parts = [f"DRIVER={{{d}}}", f"SERVER={self.server.text().strip()}"]
@@ -1302,6 +1568,8 @@ class GetData:
                         s.doc.path = None
                         s.doc.title = title
                         m.update_tab_title(s)
+                    m._remove_recent(path)
+                    _rm(path)                         # (everything is read; large files have their own copy)
                 self._remember(spec)
                 return m.open_file(path, then=tag)
             try:
@@ -1318,7 +1586,7 @@ class GetData:
     def cloud_doc(spec):
         import dbsource
         local = dbsource.fetch_cloud(spec["url"])
-        n = pl.scan_parquet(local).select(pl.len()).collect().item()
+        n = pl.scan_parquet(local, glob=False).select(pl.len()).collect().item()
         return dbsource.open_result(local, n, spec["title"])
 
     def sqlite(self):
@@ -1341,9 +1609,19 @@ class GetData:
         specs = [{"kind": "sqlite", "path": path, "query": q_, "title": f"{os.path.basename(path)} – {tr('Query')}"}] \
             if q_ else [{"kind": "sqlite", "path": path, "query": table_query(t, "sqlite"),
                          "title": f"{os.path.basename(path)} – {t}"} for t in d.chosen()]
-        for spec in specs:
-            m.run_task(f"Reading {spec['title']}…", lambda spec=spec: load(spec),
-                       lambda fr, spec=spec: self._add_frames(fr, spec))
+        self._load_specs(specs)
+
+    def _load_specs(self, specs):
+        """One after the other: only one task can run at a time."""
+        if not specs:
+            return
+        spec, rest = specs[0], specs[1:]
+
+        def done(fr):
+            self._add_frames(fr, spec)
+            if rest:
+                QTimer.singleShot(0, lambda: self._load_specs(rest))
+        self.main.run_task(f"Reading {spec['title']}…", lambda: load(spec), done)
 
     def odbc(self):
         m = self.main
@@ -1356,12 +1634,16 @@ class GetData:
         if not d.exec():
             return
         conn, pwd = d.conn_parts()
-        full = conn + (f";PWD={pwd}" if pwd else "")
-        dialect = odbc_dialect(conn)
+        full = with_password(conn, pwd)
 
-        def listed(names):
-            limit = "TOP 200 " if dialect == "mssql" else ""
-            tail = "" if dialect == "mssql" else f" LIMIT {PREVIEW_ROWS}"
+        def connect():
+            names, dialect = odbc_tables(full), odbc_dialect(conn)
+            return names, odbc_dialect(odbc_dbms(full)) if dialect == "ansi" else dialect
+
+        def listed(res):
+            names, dialect = res
+            limit = f"TOP {PREVIEW_ROWS} " if dialect in ("mssql", "access") else ""
+            tail = f" LIMIT {PREVIEW_ROWS}" if dialect in ("mysql", "postgres") else ""
             nav = NavigatorDialog(
                 m, "Navigator", names,
                 lambda t: read_odbc(full, table_query(t, dialect).replace("SELECT ", "SELECT " + limit, 1) + tail,
@@ -1374,8 +1656,10 @@ class GetData:
             specs = [{"kind": "odbc", "conn": conn, "query": q_, "title": f"{dbname} – {tr('Query')}"}] if q_ else \
                 [{"kind": "odbc", "conn": conn, "query": table_query(t, dialect), "title": f"{dbname} – {t}"}
                  for t in nav.chosen()]
+            for s in specs:
+                s["asks"] = bool(pwd)                 # whether a refresh has to ask for a password
             self._load_db_specs(specs, pwd)
-        m.run_task("Connecting…", lambda: odbc_tables(full), listed)
+        m.run_task("Connecting…", connect, listed)
 
     def database(self):
         """From database (built in): pick tables or write a query, then the rows stream to disk."""

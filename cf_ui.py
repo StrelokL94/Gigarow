@@ -1,6 +1,8 @@
 """Dialogs for conditional formatting: one rule, and the rules manager."""
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPixmap
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -37,7 +39,7 @@ class RuleDialog(QDialog):
         self.setWindowTitle(tr("Conditional formatting"))
         self.resize(520, 260)
         f = QFormLayout(self)
-        f.addRow(QLabel(tr("Column:") + f"  <b>{col}</b>"))
+        f.addRow(QLabel(tr("Column:") + f"  <b>{escape(str(col))}</b>"))
         self.type = QComboBox()
         for t, (label, *_r) in C.TYPES.items():
             self.type.addItem(tr(label), t)

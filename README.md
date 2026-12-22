@@ -35,6 +35,7 @@ Python 3.10 – 3.13.
   weekdays, Item 1…), copy/paste that adjusts references, paste values, AutoSum, undo/redo
 - 190+ Excel functions (lookups with match modes, UNIQUE/SORT/FILTER lists, TEXT formats, finance, statistics), all of them working across sheets (`Sheet2!A:A`, `Sheet2!C5`, `Sheet2!A1:C9`), live **formula columns**, single-cell formulas
 - **Lists several columns wide** like Excel 365: `=UNIQUE(A:B)`, `=SORT(A:C,2,-1)`, TRANSPOSE, CHOOSECOLS, CHOOSEROWS, HSTACK, VSTACK
+- Formulas **follow** inserted, deleted, moved and renamed rows and columns, also those of other sheets, and renamed sheets; undo puts them back
 - **Lookup indexes**: many XLOOKUP / MATCH cells into the same big column reuse one index (milliseconds per cell)
 - **Background calculation**: a heavy formula on a big sheet does not lock the window; other sheets stay usable
 - **Excel-style AutoFilter**: ▾ button on every column header with sort, value check boxes (search, Select all,
@@ -85,9 +86,9 @@ Python 3.10 – 3.13.
 - Merge with another file (XLOOKUP for whole files), column statistics, type conversion
 - **Recipes**: every column/filter/sort step is recorded; save it and replay it on next month's file
 - **Excel**: open .xlsx/.xls/.ods (every sheet as a tab); save as .xlsx (split over several sheets past 1,048,576 rows)
-- Auto-detects separator and encoding (UTF-8 / Windows-1252); saves CSV, "CSV for Excel", TSV, Parquet, XLSX
+- Auto-detects separator and encoding (UTF-8 / UTF-16 / Windows-1252); codes such as 01234 keep their leading zeros; rows with more values than the header keep them all; saves CSV, "CSV for Excel", TSV, Parquet, XLSX
 - Light and dark theme
-- Settings: language, theme, CPU threads, when to use large-file mode, cache folder
+- Settings: language, theme, decimal sign (is 1,234 a thousand or a decimal?), order of day and month (is 01/02/2024 in January or in February?), CPU threads, when to use large-file mode, cache folder
 - Crash dialog with "Copy details", log files, optional daily update check
 
 ### Speed
@@ -145,6 +146,7 @@ tests before sending a pull request.
 | `grid.py` | the spreadsheet grid |
 | `engine.py` | data engine (no GUI) |
 | `formula.py` | Excel-formula → Polars compiler |
+| `cellrefs.py`, `sheetlinks.py` | references that follow rows, columns and sheets |
 | `largefile.py` | large-file mode (disk-backed data, external sort) |
 | `getdata.py` | Get Data (CSV, Excel, folder, JSON, databases, web, clipboard) |
 | `autofilter.py` | Excel-style column filters |

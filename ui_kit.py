@@ -8,6 +8,7 @@ from PySide6.QtCore import QByteArray, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPalette, QPixmap
 from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QSizePolicy, QSlider,
                                QStackedWidget, QTabBar, QToolButton, QVBoxLayout, QWidget)
+from shiboken6 import isValid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ICON_DIR = os.path.join(HERE, "assets", "icons")
@@ -101,20 +102,21 @@ def apply(app: QApplication, theme: str):
 
 
 def _qss_icon(name: str, col: str) -> str:
-    """Write a tinted copy of an icon for use in style sheets (url(...))."""
+    """Write a tinted copy of an icon for use in style sheets. Returns "url(...)", or "none" without one. The path is
+    in quotes: with a space or a bracket in it (the name of the user) no part of the style sheet would be used."""
     import tempfile
     d = os.path.join(tempfile.gettempdir(), "gigarow-icons")
-    os.makedirs(d, exist_ok=True)
     out = os.path.join(d, f"{name}-{col.strip('#')}.svg")
-    if not os.path.exists(out):
-        try:
+    try:
+        if not os.path.exists(out) or not os.path.getsize(out):
+            os.makedirs(d, exist_ok=True)
             with open(os.path.join(ICON_DIR, name + ".svg"), encoding="utf-8") as f:
                 svg = f.read().replace("currentColor", col)
             with open(out, "w", encoding="utf-8") as f:
                 f.write(svg)
-        except OSError:
-            return ""
-    return out.replace("\\", "/")
+    except OSError:
+        return "none"
+    return 'url("' + out.replace("\\", "/").replace('"', '\\"') + '")'
 
 
 def stylesheet() -> str:
@@ -123,11 +125,11 @@ def stylesheet() -> str:
     close_h = _qss_icon("x", t["text"])
     down = _qss_icon("chevron-down", t["text_muted"])
     return f"""
-QTabBar::close-button {{ image: url({close}); subcontrol-position: right; margin: 2px; border-radius: 3px; }}
-QTabBar::close-button:hover {{ image: url({close_h}); background: {t['pressed']}; }}
-QComboBox::down-arrow {{ image: url({down}); width: 12px; height: 12px; }}
+QTabBar::close-button {{ image: {close}; subcontrol-position: right; margin: 2px; border-radius: 3px; }}
+QTabBar::close-button:hover {{ image: {close_h}; background: {t['pressed']}; }}
+QComboBox::down-arrow {{ image: {down}; width: 12px; height: 12px; }}
 QToolButton::menu-button {{ border: none; width: 14px; }}
-QToolButton::menu-arrow, QToolButton::menu-indicator {{ image: url({down}); width: 10px; height: 10px; }}
+QToolButton::menu-arrow, QToolButton::menu-indicator {{ image: {down}; width: 10px; height: 10px; }}
 QMainWindow, QDialog {{ background: {t['window']}; }}
 QToolTip {{ background: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']}; padding: 4px 6px; }}
 QLabel#FormulaTip {{ background: {t['surface']}; color: {t['text']}; border: 1px solid {t['border']};
@@ -267,15 +269,19 @@ class RibbonGroup(QWidget):
         if not text:
             return action
         p = QAction(action.icon(), text, self)
-        p.setToolTip(action.toolTip())
         p.setStatusTip(action.statusTip())
-        p.setEnabled(action.isEnabled())
         p.triggered.connect(action.trigger)
 
         def sync():
+            if not isValid(p):                    # the user's own tab with this button was removed
+                action.changed.disconnect(sync)
+                return
             p.setIcon(action.icon())
             p.setEnabled(action.isEnabled())
             p.setToolTip(action.toolTip())
+            p.setCheckable(action.isCheckable())
+            p.setChecked(action.isChecked())
+        sync()
         action.changed.connect(sync)
         return p
 

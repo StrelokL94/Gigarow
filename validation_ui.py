@@ -79,8 +79,8 @@ class ValidationDialog(QDialog):
             return {"type": "list", "items": items}
 
         def num(t):
-            t = t.strip().replace(",", ".")
-            return float(t) if t else None
+            from formula import to_float
+            return to_float(t) if t.strip() else None
         try:
             lo, hi = num(self.lo.text()), num(self.hi.text())
         except ValueError:

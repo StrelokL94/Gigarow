@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import polars as pl
 
-from engine import RID
+from engine import RID, as_text_expr
+from formula import number_to_datetime, read_when, to_float
 
 PRESETS = [  # (label, style) – Excel's standard choices
     ("Light red fill with dark red text", {"bg": "#ffc7ce", "fg": "#9c0006"}),
@@ -50,22 +51,39 @@ TYPES = {  # type: (label, needs a, needs b, kind)
 
 def _num(v):
     try:
-        return float(str(v).replace(",", ".")) if not isinstance(v, (int, float)) else float(v)
+        return to_float(v) if not isinstance(v, (int, float)) else float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _when(v):
+    """A date typed in a rule (31/01/2024, or Excel's day number) in microseconds, else None."""
+    n = _num(v)
+    d = pl.select(number_to_datetime(pl.lit(n))).item() if n is not None else read_when(v) if v not in (None, "") else None
+    return None if d is None else float(pl.Series([d], dtype=pl.Datetime("us")).cast(pl.Int64)[0])
 
 
 def expr_for(doc, rule) -> pl.Expr:
     c = rule["col"]
     t = rule["type"]
     x = pl.col(c)
-    xn = x.cast(pl.Float64, strict=False) if not str(doc.schema[c]).startswith("Date") else x.cast(pl.Int64, strict=False).cast(pl.Float64)
-    xs = x.cast(pl.String).str.to_lowercase()
+    dtype = doc.schema[c]
+    dates = dtype == pl.Date or isinstance(dtype, pl.Datetime)
+    if dates:
+        xn = x.cast(pl.Datetime("us")).cast(pl.Int64).cast(pl.Float64)
+    else:
+        xn = x.cast(pl.Float64, strict=False)
+        xn = pl.when(xn.is_finite()).then(xn)                    # (an error such as #DIV/0! is no number)
+    xs = as_text_expr(x, dtype).str.to_lowercase()
     a, b = rule.get("a"), rule.get("b")
-    na, nb = _num(a), _num(b)
+    na, nb = (_when(a), _when(b)) if dates else (_num(a), _num(b))
     if t in ("gt", "lt", "between", "eq", "neq") and na is not None and (t != "between" or nb is not None):
         lo, hi = (min(na, nb), max(na, nb)) if t == "between" else (na, na)
-        return {"gt": xn > na, "lt": xn < na, "between": (xn >= lo) & (xn <= hi), "eq": xn == na, "neq": xn != na}[t]
+        return {"gt": xn > na, "lt": xn < na, "between": (xn >= lo) & (xn <= hi), "eq": xn == na,
+                "neq": (xn != na).fill_null(True) & x.is_not_null()}[t]
+    if t in ("gt", "lt", "between") and dtype == pl.String and a not in (None, ""):          # texts in alphabetical order
+        lo, hi = sorted((str(a).lower(), str(b if t == "between" else a).lower()))
+        return ({"gt": xs > lo, "lt": xs < lo, "between": (xs >= lo) & (xs <= hi)}[t]) & (xs != "")
     if t in ("eq", "neq"):
         e = xs == str(a or "").lower()
         return e if t == "eq" else ~e
@@ -116,7 +134,18 @@ def evaluate(doc, rules) -> dict:
             continue
     if not exprs:
         return {}
-    df = _collect(doc, _base_lazy(doc).select([pl.col(RID)] + exprs).sort(RID))
+    lf = _base_lazy(doc)
+    try:
+        df = _collect(doc, lf.select([pl.col(RID)] + exprs).sort(RID))
+    except pl.exceptions.PolarsError:              # one rule cannot be calculated: the others still work
+        good = []
+        for e in exprs:
+            try:
+                _collect(doc, lf.head(1000).select(e))
+                good.append(e)
+            except pl.exceptions.PolarsError:
+                pass
+        df = _collect(doc, lf.select([pl.col(RID)] + good).sort(RID))
     out = {}
     rid = df.get_column(RID)
     contiguous = rid.len() == 0 or (int(rid[0]) == 0 and int(rid[-1]) == rid.len() - 1)

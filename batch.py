@@ -31,8 +31,8 @@ def _open(path, large=None):
                     return G.combine_folder_large(files, kind, True)
                 return Document(G.combine_folder(files, kind), title=os.path.basename(path))
         raise FileNotFoundError(f"No CSV, Parquet or Excel files in {path}")
-    if path.lower().endswith((".xlsx", ".xlsm", ".xls", ".ods")):
-        from excel_io import read_sheets
+    from excel_io import is_excel, read_sheets
+    if is_excel(path):
         name, df = next(iter(read_sheets(path).items()))
         return Document(df, title=name)
     if large or os.path.getsize(path) > 2e9:
@@ -54,6 +54,8 @@ def run(recipe_path, input_path, output_path, large=None) -> int:
         doc.commit()
         n = doc.save(out, view_only=bool(doc.filter_text))
         log.info("batch: %s on %s -> %s (%s rows)", recipe_path, input_path, out, n)
+        if getattr(doc, "save_note", ""):
+            log.warning("batch: %s", doc.save_note)
         return 0
     finally:
         try:

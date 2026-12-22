@@ -1,6 +1,8 @@
 """Dialogs and panels for the data tools: column profile, cleaning, similar spellings, compare, SQL, pivot."""
 from __future__ import annotations
 
+from html import escape
+
 from PySide6.QtCore import QRectF, QSize, Qt, QThreadPool, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -139,9 +141,10 @@ class ProfilePanel(QScrollArea):
         if key == self._key:
             return
         self._key = key
-        self.title.setText(f"<b>{col}</b><br><span style='color:{THEME['text_muted']}'>{tr('Calculating…')}</span>")
+        name = escape(col)
+        self.title.setText(f"<b>{name}</b><br><span style='color:{THEME['text_muted']}'>{tr('Calculating…')}</span>")
         doc = s.doc
-        _bg(lambda: A.profile(doc, col), self._show, lambda m: self.title.setText(f"<b>{col}</b><br>{m}"))
+        _bg(lambda: A.profile(doc, col), self._show, lambda m: self.title.setText(f"<b>{name}</b><br>{escape(m)}"))
 
     def _show(self, p):
         while self.grid.count():
@@ -149,7 +152,7 @@ class ProfilePanel(QScrollArea):
             if w:
                 w.deleteLater()
         rows = max(1, p["rows"])
-        self.title.setText(f"<b>{p['column']}</b><br><span style='color:{THEME['text_muted']}'>{p['type']}</span>")
+        self.title.setText(f"<b>{escape(p['column'])}</b><br><span style='color:{THEME['text_muted']}'>{p['type']}</span>")
         lines = [(tr("Rows"), f"{p['rows']:,}"),
                  (tr("Blanks"), f"{p['blanks']:,}  ({p['blanks'] / rows:.1%})"),
                  (tr("Distinct values"), f"{p['distinct']:,}")]
@@ -184,7 +187,7 @@ class SplitDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Split column"))
         f = QFormLayout(self)
-        f.addRow(QLabel(tr("Split") + f" <b>{col}</b> " + tr("into new columns after it.")))
+        f.addRow(QLabel(tr("Split") + f" <b>{escape(col)}</b> " + tr("into new columns after it.")))
         self.sep = QComboBox()
         for label, _ in SEPARATORS:
             self.sep.addItem(tr(label))
@@ -212,7 +215,7 @@ class MergeDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Merge columns"))
         f = QFormLayout(self)
-        f.addRow(QLabel(tr("Columns:") + " <b>" + ", ".join(cols) + "</b>"))
+        f.addRow(QLabel(tr("Columns:") + " <b>" + escape(", ".join(cols)) + "</b>"))
         self.sep = QLineEdit(" ")
         self.name = QLineEdit("_".join(cols))
         f.addRow(tr("Separator:"), self.sep)
@@ -325,14 +328,14 @@ class SqlDialog(QDialog):
         used = set()
         self.tables = {A.table_name(s.doc.title, used): s.doc for s in sheets}
         v = QVBoxLayout(self)
-        names = "   ".join(f"<b>{n}</b> ({d.title})" for n, d in self.tables.items())
+        names = "   ".join(f"<b>{escape(A.sql_name(n))}</b> ({escape(d.title)})" for n, d in self.tables.items())
         lab = QLabel(tr("Tables:") + " " + names)
         lab.setWordWrap(True)
         v.addWidget(lab)
         self.edit = QPlainTextEdit()
         self.edit.setFont(QFont("Consolas", 10))
         first = next(iter(self.tables), "sheet")
-        self.edit.setPlainText(f"SELECT *\nFROM {first}\nLIMIT 100")
+        self.edit.setPlainText(f"SELECT *\nFROM {A.sql_name(first)}\nLIMIT 100")
         self.edit.setMaximumHeight(160)
         v.addWidget(self.edit)
         h = QHBoxLayout()

@@ -18,7 +18,9 @@ Differences from the in-memory mode, shown to the user in the status bar:
 from __future__ import annotations
 
 import codecs
+import dataclasses
 import cellstyle
+import sheetlinks
 import glob
 import contextlib
 import hashlib
@@ -26,6 +28,7 @@ import logging
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import time
@@ -33,11 +36,16 @@ import uuid
 
 import polars as pl
 
-from engine import (RID, Document, LoadOptions, _coerce, as_text_expr, _sample, cast_expr, detect_encoding, is_text,
-                    replace_expr, sniff_delimiter)
+from engine import (BAD_CHARS_NOTE, LONG_ROWS_NOTE, RID, Document, LoadOptions, _coerce, _holds_something, _sample,
+                    as_text_expr, cast_expr, detect_encoding, fmt_value, is_long_row_error, late_encoding, month_order,
+                    plain_exprs, plain_table, read_exact, search_text, sniff_delimiter, stream, sure_dates, typed_texts,
+                    wide_start)
+from cellrefs import REF_ERROR, RowMap, rename_column_refs
 from formula import FormulaError, compile_formula_ex, is_spill_formula
 from recipes import recorded
 from version import APP_ID
+
+_OTHER_ROWS = re.compile(r"\$?\b[A-Za-z]{1,3}\$?\d+\b|\bROWS?\s*\(", re.I)     # A5, $B$2, ROW(): depends on row numbers
 
 SORT_BUDGET = int(os.environ.get("GIGAROW_SORT_MB", "256")) * 1024 ** 2   # working memory of one sort bucket
 ROW_GROUP = 50_000
@@ -48,10 +56,7 @@ MAX_UNDO_DISK = 3
 # ----------------------------------------------------------------------------- helpers
 def collect(lf: pl.LazyFrame) -> pl.DataFrame:
     """Streaming collect (constant memory where possible) on Polars 1.x and 2.x."""
-    try:
-        return lf.collect(engine="streaming")
-    except TypeError:
-        return lf.collect(streaming=True)
+    return stream(lf)
 
 
 def cache_dir() -> str:
@@ -80,6 +85,13 @@ def available_ram_bytes() -> int:
         return 4 * 1024 ** 3
 
 
+def scan_parts(path) -> pl.LazyFrame:
+    """A Parquet file, or a folder with the parts of one."""
+    if os.path.isdir(path):
+        path = sorted(glob.glob(os.path.join(glob.escape(path), "*.parquet")))
+    return pl.scan_parquet(path, glob=False)
+
+
 def _new_path(prefix, suffix=".parquet"):
     return os.path.join(cache_dir(), f"{prefix}-{uuid.uuid4().hex[:12]}{suffix}")
 
@@ -94,19 +106,50 @@ def _remove(path):
         pass
 
 
-def prune_cache(max_age_days=1):
-    """Delete conversion caches not used for a month and leftovers of crashed sessions."""
-    now = time.time()
-    for p in glob.glob(os.path.join(cache_dir(), "*")):
+def other_instances() -> list[int]:
+    """Process ids of other running Gigarow windows and batch runs (they share the cache folder)."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    me = psutil.Process()
+    own = {me.pid, *(p.pid for p in me.parents()), *(p.pid for p in me.children(recursive=True))}
+    out = []
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        if p.info["pid"] in own:
+            continue
+        name = (p.info["name"] or "").lower()
+        if name.startswith("gigarow") or name.startswith("python") and any(
+                os.path.basename(a).lower() == "gigarow.py" for a in p.info["cmdline"] or ()):
+            out.append(p.info["pid"])
+    return out
+
+
+# files the program makes in the cache folder for as long as a sheet is open. (Not "dbraw-": the rows kept for
+# "only new rows" database sources may be gone from the database.)
+_LEFTOVERS = ("src-", "work-", "view-", "tmp-", "project-", "query-", "folder-", "merge-", "gigarow-db-")
+
+
+def prune_cache() -> int:
+    """Delete what sessions that crashed left behind. Called when the program starts, before a file is opened."""
+    old, now = [], time.time()
+    for p in glob.glob(os.path.join(glob.escape(cache_dir()), "*")):
         try:
-            age = now - os.path.getmtime(p)
-            name = os.path.basename(p)
-            if name.startswith("src-") and age > max_age_days * 86400:
-                _remove(p)
-            elif name.startswith(("work-", "view-", "tmp-")) and age > 86400:
-                _remove(p)
+            if os.path.basename(p).startswith(_LEFTOVERS) and now - os.path.getmtime(p) > 86400:
+                old.append(p)
         except OSError:
             pass
+    if not old:
+        return 0
+    try:
+        if other_instances():                       # they may be in use there
+            return 0
+    except Exception:  # noqa: BLE001
+        return 0
+    for p in old:
+        _remove(p)
+    logging.getLogger("Gigarow").info("cache: %d old files removed", len(old))
+    return len(old)
 
 
 def _transcode_to_utf8(path, encoding, out):
@@ -142,10 +185,13 @@ def convert_to_cache(path: str, opts: LoadOptions | None = None):
     return out, info
 
 
-def _convert_to_cache(path: str, opts: LoadOptions | None = None):
+def _convert_to_cache(path: str, opts: LoadOptions | None = None, _wide=False):
+    import formula
     opts = opts or LoadOptions()
     st = os.stat(path)
-    key = hashlib.sha1(f"{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{opts}".encode()).hexdigest()[:20]
+    # (v5: not the copies older versions made: 31/01/24 was the year 24, long rows were cut, codes became numbers)
+    key = hashlib.sha1(f"v5|{os.path.abspath(path)}|{st.st_size}|{st.st_mtime_ns}|{opts}|{formula.DAY_FIRST}"
+                       .encode()).hexdigest()[:20]
     out = os.path.join(cache_dir(), f"src-{key}.parquet")
     meta_path = out + ".json"
     if os.path.exists(out) and os.path.exists(meta_path):
@@ -159,10 +205,12 @@ def _convert_to_cache(path: str, opts: LoadOptions | None = None):
         raise OSError(f"Not enough free disk space for large-file mode: about {need:.1f} GB needed in {cache_dir()}.")
     info = {"separator": ",", "encoding": "utf8", "note": ""}
     tmp = _new_path("tmp")
-    temp_text = None
+    temp_text = temp_wide = None
     try:
         if path.lower().endswith((".parquet", ".pq")):
-            pl.scan_parquet(path).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
+            lf = pl.scan_parquet(path, glob=False)
+            plain, info["note"] = plain_exprs(lf.drop(RID, strict=False).collect_schema())
+            lf.drop(RID, strict=False).with_columns(plain).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
         else:
             raw = _sample(path)
             enc = opts.encoding or detect_encoding(raw)
@@ -173,33 +221,85 @@ def _convert_to_cache(path: str, opts: LoadOptions | None = None):
                 temp_text = _new_path("tmp", ".csv")
                 _transcode_to_utf8(path, enc, temp_text)
                 src = temp_text
-            kw = dict(separator=sep, has_header=opts.has_header, encoding="utf8-lossy",
+            # guessed from the start of the file: read strictly, so that other characters further down are noticed
+            guessed = not opts.encoding and enc == "utf8-lossy"
+            kw = dict(separator=sep, has_header=opts.has_header, encoding="utf8" if guessed else "utf8-lossy",
                       truncate_ragged_lines=True, try_parse_dates=opts.parse_dates and not opts.all_text,
-                      low_memory=False)
+                      low_memory=False, glob=False)
             if opts.all_text:
                 kw["infer_schema"] = False
             else:
                 kw["infer_schema_length"] = 50000
             if opts.decimal_comma and sep != ",":
                 kw["decimal_comma"] = True
+            if _wide:                                      # rows with more values than the first line
+                extra, temp_wide = [], _new_path("tmp", ".csv")
+                with open(src, "rb") as f, open(temp_wide, "wb") as g:
+                    start, extra = wide_start(f, sep, opts.has_header)
+                    g.write(start)
+                    shutil.copyfileobj(f, g, 1 << 22)
+                src = temp_wide
+                some = collect(pl.scan_csv(src, separator=sep, has_header=opts.has_header, encoding="utf8-lossy",
+                                           infer_schema=False, truncate_ragged_lines=True, glob=False)
+                               .select([_holds_something(c).fill_null(False).alias(c) for c in extra])).row(0)
+                last = max((i for i, x in enumerate(some) if x), default=-1)
+                unused = extra[last + 1:]
+                if last >= 0 and opts.has_header:
+                    info["note"] = LONG_ROWS_NOTE.format(extra[0] if not last else f"{extra[0]} – {extra[last]}")
+            dates = {}
             if not opts.all_text:
-                from engine import fast_schema
+                from engine import _head_bytes, date_columns, date_exprs, fast_schema
                 _sch = fast_schema(src, kw, opts.parse_dates)
+                if opts.parse_dates:
+                    dates = date_columns(_head_bytes(src, 300), dict(kw, encoding="utf8-lossy"), opts.day_first)
                 if _sch:
+                    _sch.update({c: pl.String for c, v in dates.items() if c in _sch and not (v and v[3])})
                     kw["schema"] = _sch
                     kw["try_parse_dates"] = False
                     kw.pop("infer_schema_length", None)
+
+            kw["truncate_ragged_lines"] = _wide             # (an error tells that there are longer rows)
+
+            def write(lf):
+                if _wide:
+                    lf = lf.drop(unused)
+                info["dates"] = {}
+                texts = {c: v for c, v in dates.items() if lf.collect_schema().get(c) == pl.String}
+                if texts:
+                    lf = lf.with_columns(date_exprs(lf, texts, opts.day_first, info["dates"]))
+                lf.with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
+
+            def scan(schema):
+                return pl.scan_csv(src, schema=schema, **{k: v for k, v in kw.items() if k != "schema"})
+            schema = kw.get("schema")
             try:
-                pl.scan_csv(src, **kw).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
+                if schema:
+                    read_exact(scan, schema, write)
+                else:
+                    write(pl.scan_csv(src, **kw))
             except Exception as first:  # noqa: BLE001  mixed types further down -> all text
                 _remove(tmp)
+                if is_long_row_error(first, opts.has_header) and not _wide:
+                    return _convert_to_cache(path, opts, True)
+                real = late_encoding(path) if guessed else None
+                if real:
+                    out, info = _convert_to_cache(path, dataclasses.replace(opts, encoding=real))
+                    if real == "utf8-lossy" and not info["note"]:
+                        info["note"] = BAD_CHARS_NOTE
+                    return out, info
                 if "schema" in kw:
                     from engine import sample_rows
                     if sample_rows(src, sep)[1] <= 60:  # narrow file: the old full inference is cheap
                         try:
                             k2 = dict(kw); k2.pop("schema")
-                            k2.update(infer_schema_length=50000, try_parse_dates=opts.parse_dates)
-                            pl.scan_csv(src, **k2).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
+                            k2.update(infer_schema_length=50000, try_parse_dates=opts.parse_dates,
+                                      truncate_ragged_lines=True)
+                            sch = dict(pl.scan_csv(src, **k2).collect_schema())
+                            sch.update({c: pl.String for c, t in schema.items()
+                                        if t == pl.String and (sch.get(c, t).is_numeric() or c in dates)})
+                            read_exact(lambda s: pl.scan_csv(src, **k2, schema_overrides={
+                                c: t for c, t in s.items() if t == pl.String}), sch, write)
+                            sure_dates(pl.scan_parquet(tmp, glob=False), dates, info["dates"])
                             os.replace(tmp, out)
                             with open(meta_path, "w", encoding="utf-8") as f:
                                 json.dump(info, f)
@@ -210,17 +310,22 @@ def _convert_to_cache(path: str, opts: LoadOptions | None = None):
                 kw.pop("infer_schema_length", None)
                 kw.pop("decimal_comma", None)
                 kw.pop("schema", None)
-                kw.update(infer_schema=False, try_parse_dates=False)
-                pl.scan_csv(src, **kw).with_row_index(RID).sink_parquet(tmp, row_group_size=ROW_GROUP)
-                info["note"] = ("Some columns had mixed types, so everything was loaded as text "
+                kw.update(infer_schema=False, try_parse_dates=False, truncate_ragged_lines=True)
+                dates = {}
+                write(pl.scan_csv(src, **kw))
+                info["note"] = (info["note"] + "\n\n" if info["note"] else "") + (
+                                "Some columns had mixed types, so everything was loaded as text "
                                 f"(change types with Data ▸ Change type). Detail: {str(first)[:200]}")
+            if dates:
+                sure_dates(pl.scan_parquet(tmp, glob=False), dates, info["dates"])
         os.replace(tmp, out)
         with open(meta_path, "w", encoding="utf-8") as f:
             json.dump(info, f)
     finally:
         _remove(tmp)
-        if temp_text:
-            _remove(temp_text)
+        for t in (temp_text, temp_wide):
+            if t:
+                _remove(t)
     prune_cache()
     return out, info
 
@@ -235,10 +340,18 @@ class _FrameProxy:
     def select(self, *exprs):
         return collect((self.base if self.base is not None else self.doc._plan()).select(*exprs))
 
+    def run(self, fn):
+        """fn(the data as a lazy table), calculated in one pass over the file."""
+        return collect(fn(self.base if self.base is not None else self.doc._plan()))
+
 
 # ----------------------------------------------------------------------------- the document
 class DiskDocument(Document):
     large = True
+    STATE_FORMULAS = (3, 4, 13, 14, 6)
+
+    def state_rows(self, st):
+        return st[11]
 
     def __init__(self, cache_path, path=None, title=None, separator=",", note=""):
         # deliberately not calling Document.__init__: there is no in-memory DataFrame
@@ -279,7 +392,7 @@ class DiskDocument(Document):
 
     # ---- plans
     def _scan(self):
-        return pl.scan_parquet(self.cache)
+        return pl.scan_parquet(self.cache, glob=False)
 
     def _apply_steps(self, lf, steps):
         for st in steps:
@@ -291,8 +404,7 @@ class DiskDocument(Document):
         return self._join_overlay(lf) if overlay and self.overlay else lf
 
     def _view_scan(self, overlay=False):
-        src = os.path.join(self.view_path, "*.parquet") if os.path.isdir(self.view_path) else self.view_path
-        lf = self._apply_steps(pl.scan_parquet(src), self.steps[self.view_from:])
+        lf = self._apply_steps(scan_parts(self.view_path), self.steps[self.view_from:])
         return self._join_overlay(lf) if overlay and self.overlay else lf
 
     def _source(self, overlay=True):
@@ -317,8 +429,8 @@ class DiskDocument(Document):
         out = []
         for c, (rids, vals) in by_col.items():
             new, dt = _coerce(vals, self._schema[c])
-            df = pl.DataFrame({RID: pl.Series(rids, dtype=self._rid_dtype), "__v": new.cast(dt),
-                               "__f": pl.Series([True] * len(rids))})
+            df = pl.DataFrame({RID: pl.Series(rids, dtype=self._rid_dtype), "\x00v": new.cast(dt),
+                               "\x00f": pl.Series([True] * len(rids))})
             out.append((c, df, dt))
         return out
 
@@ -329,8 +441,8 @@ class DiskDocument(Document):
                                       else pl.col(c).cast(dt, strict=False)).alias(c))
             right = ov if eager else ov.lazy()
             lf = (lf.join(right, on=RID, how="left", maintain_order="left")
-                  .with_columns(pl.when(pl.col("__f").fill_null(False)).then(pl.col("__v")).otherwise(pl.col(c)).alias(c))
-                  .drop("__v", "__f"))
+                  .with_columns(pl.when(pl.col("\x00f").fill_null(False)).then(pl.col("\x00v")).otherwise(pl.col(c)).alias(c))
+                  .drop("\x00v", "\x00f"))
         return lf
 
     # ---- basic info
@@ -396,19 +508,19 @@ class DiskDocument(Document):
         if hi - lo < 200_000:      # typical: a block selected on screen
             ids = self._view_scan().slice(lo, hi - lo + 1).select(RID).collect().to_series()
             return [int(ids[p - lo]) for p in positions]
-        want = pl.DataFrame({"__pos": pl.Series(positions, dtype=pl.UInt64)})
-        got = collect(self._view_scan().select(RID).with_row_index("__pos")
-                      .with_columns(pl.col("__pos").cast(pl.UInt64))
-                      .join(want.lazy(), on="__pos", how="inner"))
-        m = dict(zip(got["__pos"].to_list(), got[RID].to_list()))
+        want = pl.DataFrame({"\x00pos": pl.Series(positions, dtype=pl.UInt64)})
+        got = collect(self._view_scan().select(RID).with_row_index("\x00pos")
+                      .with_columns(pl.col("\x00pos").cast(pl.UInt64))
+                      .join(want.lazy(), on="\x00pos", how="inner"))
+        m = dict(zip(got["\x00pos"].to_list(), got[RID].to_list()))
         return [int(m[p]) for p in positions]
 
-    def get_block(self, offset, n):
+    def get_block(self, offset, n, text=fmt_value):
         n = max(0, min(n, self.n_rows - offset))
         if n == 0:
             return [], [], set()
         blk = self._source(overlay=False).slice(offset, n).collect()
-        return self._format_block(blk)
+        return self._format_block(blk, text)
 
     def nonempty_mask(self, ci):
         c = self.columns[ci]
@@ -428,6 +540,7 @@ class DiskDocument(Document):
                 [dict(r) for r in self.regions], set(self._empty_cols), cellstyle.snapshot(self))
 
     def _restore(self, st):
+        self._moves_new = ()
         (self.cache, self.steps, self.overlay, self.formulas, self.formula_deps, self.formula_agg,
          self.filter_text, self.sort_spec, self.view_path, self.view_from, self.view_n, self._total_v,
          self.stale_formulas, self.formula_anchor, self.regions, self._empty_cols, styles) = st
@@ -435,10 +548,14 @@ class DiskDocument(Document):
         self.view_idx = True if self.view_path else None
         self._refresh_meta()
 
-    def _gc(self):
-        keep = {self.cache, self.view_path, self.src_cache}
+    def files_in_use(self) -> set:
+        keep = {self.cache, self.view_path, self.src_cache, self.src_cache + ".json"} | set(getattr(self, "_keep_files", ()))
         for st in self.undo_stack + self.redo_stack:
             keep.update({st[0], st[8]})
+        return {p for p in keep if p}
+
+    def _gc(self):
+        keep = self.files_in_use()
         for f in list(self.owned):
             if f not in keep:
                 _remove(f)
@@ -473,6 +590,7 @@ class DiskDocument(Document):
         self._gc()
         if self.src_cache in self.owned:          # made for this sheet only (a query, a combined folder)
             _remove(self.src_cache)
+            _remove(self.src_cache + ".json")
             self.owned.discard(self.src_cache)
         for f in getattr(self, "_keep_files", ()):  # copies of other sheets read by merge steps
             _remove(f)
@@ -483,24 +601,29 @@ class DiskDocument(Document):
         expr, comp = self._compile_ex(text, anchor=anchor)
         return expr, comp.deps
 
-    def _compile_info(self, text, anchor=None):
-        return self._compile_ex(text, anchor=anchor)
+    def _compile_info(self, text, anchor=None, few_rows=False, rids=None, info_only=False):
+        return self._compile_ex(text, None, anchor, few_rows, rids, info_only)
 
-    def _compile_ex(self, text, base=None, anchor=None, few_rows=False):
+    def _compile_ex(self, text, base=None, anchor=None, few_rows=False, rids=None, info_only=False):
         """Aggregates (SUM, COUNTIF...) are computed once with a streaming pass and used as numbers,
         so the formula itself works row by row and never needs the whole column in memory."""
         src = base if base is not None else self._plan()
 
         def scalar(e):
-            return collect(src.select(e.alias("__s"))).item()
+            return collect(src.select(e.alias("\x00s"))).item()
         # the types of the data being calculated (a number column may have become text through an edit)
         try:
             schema = dict(src.collect_schema())
         except Exception:  # noqa: BLE001
             schema = self.schema
-        return compile_formula_ex(text, self.columns, schema, RID, cell_lookup=self._cell_lookup,
+
+        def cell(col, row):                             # $B$1 as it is in the data being calculated now
+            if not 0 < row <= self._total:
+                raise FormulaError(f"Row {row} does not exist")
+            return collect(base.filter(pl.col(RID) == row - 1).select(col)).item()
+        return compile_formula_ex(text, self.columns, schema, RID, cell_lookup=self._cell_lookup if base is None else cell,
                                   frame=_FrameProxy(self, base), scalar_eval=scalar, anchor_row=anchor,
-                                  few_rows=few_rows)
+                                  few_rows=few_rows, rids=rids, info_only=info_only)
 
     def _cell_lookup(self, col, row):
         rid = row - 1
@@ -509,12 +632,12 @@ class DiskDocument(Document):
         return self.cell_value(rid, col)
 
     def eval_cell_formula(self, text, rid):
-        expr, _ = self.compile(text, anchor=rid)
-        return collect(self._plan().with_columns(expr.alias("__v")).filter(pl.col(RID) == rid).select("__v")).item()
+        expr, _ = self._compile_ex(text, anchor=rid, rids=[rid])
+        return collect(self._plan().with_columns(expr.alias("\x00v")).filter(pl.col(RID) == rid).select("\x00v")).item()
 
     def preview_formula(self, text, n=30):
         expr, comp = self._compile_ex(text)
-        vals = self._source().with_columns(expr.alias("__v")).select("__v").head(n).collect()["__v"].to_list()
+        vals = self._source().with_columns(expr.alias("\x00v")).select("\x00v").head(n).collect()["\x00v"].to_list()
         return vals, comp.deps
 
     def set_cells(self, items):
@@ -551,9 +674,9 @@ class DiskDocument(Document):
                 r = pl.Series([rid], dtype=pl.UInt32)
                 if isinstance(t, str) and t.startswith("=") and len(t) > 1:
                     text = t.strip()
-                    expr, comp = self._compile_ex(text, anchor=rid, few_rows=True)
-                    self.overlay[(rid, c)] = collect(self._plan().with_columns(expr.alias("__v"))
-                                                     .filter(pl.col(RID) == rid).select("__v")).item()
+                    expr, comp = self._compile_ex(text, anchor=rid, few_rows=True, rids=[rid])
+                    self.overlay[(rid, c)] = collect(self._plan().with_columns(expr.alias("\x00v"))
+                                                     .filter(pl.col(RID) == rid).select("\x00v")).item()
                     self._register_formula(c, text, rid, r, comp)
                 else:
                     if self._is_formula_cell(rid, c):
@@ -577,8 +700,8 @@ class DiskDocument(Document):
         return self._view_scan().slice(p0, p1 - p0 + 1).select(RID).collect().to_series().cast(pl.UInt32)
 
     def values_at(self, col, rids):
-        want = pl.DataFrame({RID: rids.cast(self._rid_dtype)}).with_row_index("__o")
-        got = collect(self._plan().join(want.lazy(), on=RID, how="inner").select("__o", col)).sort("__o")
+        want = pl.DataFrame({RID: rids.cast(self._rid_dtype)}).with_row_index("\x00o")
+        got = collect(self._plan().join(want.lazy(), on=RID, how="inner").select("\x00o", col)).sort("\x00o")
         return got.get_column(col)
 
     def _queue(self, op):
@@ -601,7 +724,7 @@ class DiskDocument(Document):
         rids = rids.cast(pl.UInt32).unique().sort()
         if rids.len() == 1 and is_spill_formula(text):
             rids = self._spill_rids(col, int(rids[0]))
-        expr, comp = self._compile_ex(text, anchor=anchor)
+        expr, comp = self._compile_ex(text, anchor=anchor, rids=rids)
         if col in comp.deps and comp.needs_order and rids.len() > 1:
             raise FormulaError(f"A filled formula in column {col} refers to other rows of the same column "
                                f"(like =D1+1 in D2). Use Fill Series or ROW() for numbering instead.")
@@ -657,7 +780,7 @@ class DiskDocument(Document):
                 target = pl.Float64 if (cur.is_float() or value_dtype.is_float()) else pl.Int64
             else:
                 target = pl.String
-        flag = pl.DataFrame({RID: rids.cast(self._rid_dtype), "__f": pl.Series([True] * rids.len())}).lazy()
+        flag = pl.DataFrame({RID: rids.cast(self._rid_dtype), "\x00f": pl.Series([True] * rids.len())}).lazy()
         if target == pl.String:            # numbers become text the way the sheet shows them (84, not 84.0)
             v_ = as_text_expr(value_expr, value_dtype) if value_dtype not in (pl.Null, pl.String) else \
                 value_expr.cast(pl.String, strict=False)
@@ -665,10 +788,10 @@ class DiskDocument(Document):
         else:
             v_ = value_expr.cast(target, strict=False)
             old_ = pl.col(col).cast(target, strict=False)
-        lf = lf.with_columns(v_.alias("__v"))
+        lf = lf.with_columns(v_.alias("\x00v"))
         lf = lf.join(flag, on=RID, how="left", maintain_order="left")
-        return lf.with_columns(pl.when(pl.col("__f").fill_null(False)).then(pl.col("__v"))
-                               .otherwise(old_).alias(col)).drop("__v", "__f")
+        return lf.with_columns(pl.when(pl.col("\x00f").fill_null(False)).then(pl.col("\x00v"))
+                               .otherwise(old_).alias(col)).drop("\x00v", "\x00f")
 
     def _apply_ops(self, lf, ops):
         for op in ops:
@@ -677,7 +800,7 @@ class DiskDocument(Document):
                 lf = lf.with_columns(op[2].alias(col))
             elif kind == "formula":
                 rids, expr = op[2], op[3]
-                dt = lf.select(expr.alias("__t")).collect_schema()["__t"]
+                dt = lf.select(expr.alias("\x00t")).collect_schema()["\x00t"]
                 lf = self._merge(lf, col, rids, expr, dt)
             elif kind == "copy":
                 rids, src = op[2], op[3]
@@ -687,34 +810,45 @@ class DiskDocument(Document):
                 if vals.len() == 1 and rids.len() != 1:
                     lf = self._merge(lf, col, rids, pl.lit(vals[0], dtype=vals.dtype), vals.dtype)
                 else:
-                    frame = pl.DataFrame({RID: rids.cast(self._rid_dtype), "__w": vals}).lazy()
+                    frame = pl.DataFrame({RID: rids.cast(self._rid_dtype), "\x00w": vals}).lazy()
                     lf = lf.join(frame, on=RID, how="left", maintain_order="left")
-                    lf = self._merge(lf, col, rids, pl.col("__w"), vals.dtype).drop("__w")
+                    lf = self._merge(lf, col, rids, pl.col("\x00w"), vals.dtype).drop("\x00w")
             self._empty_cols.discard(col)
         return lf
 
     def _with_formulas(self, lf):
+        self.formula_errors = {}                     # like in normal mode: report it and go on with the others
         for col, text in self.formulas.items():
-            expr, _ = self._compile_ex(text, base=lf, anchor=self.formula_anchor.get(col))
+            try:
+                expr, _ = self._compile_ex(text, base=lf, anchor=self.formula_anchor.get(col))
+            except FormulaError as e:
+                self.formula_errors[col] = str(e).split("\n")[0][:300]
+                expr = pl.lit(None, dtype=lf.collect_schema().get(col, pl.String))
             lf = lf.with_columns(expr.alias(col))
         for r in self.regions:
             few = r["rids"].len() <= 5000
-            expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"], few_rows=few)
+            try:
+                expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"], few_rows=few, rids=r["rids"])
+            except FormulaError as e:
+                self.formula_errors[f"{r['col']} ({r['text']})"] = str(e).split("\n")[0][:300]
+                if REF_ERROR in r["text"]:           # the cell it used was deleted: do not keep showing the old number
+                    lf = self._merge(lf, r["col"], r["rids"], pl.lit(None), pl.Null)
+                continue
             if few and not (comp.has_agg or comp.needs_order or comp.array_out):
                 lf = self._merge_few(lf, r["col"], r["rids"], expr)     # a few cells: computed only for them
                 continue
             if few:
-                expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"])
-            dt = lf.select(expr.alias("__t")).collect_schema()["__t"]
+                expr, comp = self._compile_ex(r["text"], base=lf, anchor=r["anchor"], rids=r["rids"])
+            dt = lf.select(expr.alias("\x00t")).collect_schema()["\x00t"]
             lf = self._merge(lf, r["col"], r["rids"], expr, dt)
         return lf
 
     def _merge_few(self, lf, col, rids, expr):
         """A formula in a few cells of a huge file: evaluated for those rows only, then put in place."""
         want = rids.cast(self._rid_dtype)
-        vals = collect(lf.filter(pl.col(RID).is_in(want.implode())).select(pl.col(RID), expr.alias("__nv")))
+        vals = collect(lf.filter(pl.col(RID).is_in(want.implode())).select(pl.col(RID), expr.alias("\x00nv")))
         joined = lf.join(vals.lazy(), on=RID, how="left", maintain_order="left")
-        return self._merge(joined, col, rids, pl.col("__nv"), vals.schema["__nv"]).drop("__nv")
+        return self._merge(joined, col, rids, pl.col("\x00nv"), vals.schema["\x00nv"]).drop("\x00nv")
 
     @contextlib.contextmanager
     def deferred(self):
@@ -914,17 +1048,17 @@ class DiskDocument(Document):
                     df = df.filter(filt)
                 if df.height == 0:
                     continue
-                df = df.with_columns(bucket_expr.alias("__b"))
-                for part in df.partition_by("__b"):
-                    b = int(part["__b"][0])
-                    part.drop("__b").write_parquet(os.path.join(tmp_dir, f"b{b:06d}-{start:012d}.parquet"))
+                df = df.with_columns(bucket_expr.alias("\x00b"))
+                for part in df.partition_by("\x00b"):
+                    b = int(part["\x00b"][0])
+                    part.drop("\x00b").write_parquet(os.path.join(tmp_dir, f"b{b:06d}-{start:012d}.parquet"))
                 del df
             written = 0
             for b in range(len(bounds) + 1):
                 files = sorted(glob.glob(os.path.join(tmp_dir, f"b{b:06d}-*.parquet")))
                 if not files:
                     continue
-                df = pl.concat([pl.read_parquet(f) for f in files], how="vertical_relaxed")
+                df = pl.concat([pl.read_parquet(f, glob=False) for f in files], how="vertical_relaxed")
                 df.sort(sort_by, descending=sort_desc, nulls_last=True).write_parquet(
                     os.path.join(out_dir, f"part-{b:06d}.parquet"), row_group_size=ROW_GROUP)
                 written += 1
@@ -965,13 +1099,53 @@ class DiskDocument(Document):
         return self._mutate(fn)
 
     # ---- rows (rewrite the cache)
+    def _formulas_need_f9(self):
+        """Do formulas have to be calculated again after rows were deleted? (Not when every formula only reads its
+        own row.)"""
+        return bool(self.regions) or any(self.formula_agg.get(c) or _OTHER_ROWS.search(t)
+                                         for c, t in self.formulas.items())
+
+    def _follows_rows(self):
+        """Is there anything (formulas, formatting ...) that has to move when rows are deleted?"""
+        return bool(self.regions or getattr(self, "cell_styles", None) or _OTHER_ROWS.search(self.filter_text or "")
+                    or (getattr(self, "table", None) or {}).get("range") or sheetlinks.watched(self)
+                    or any(_OTHER_ROWS.search(t) for t in self.formulas.values()))
+
+    def _drop_rows(self, fn, dropped=None):
+        """Write the file again without the rows fn removes from a plan. dropped: their row ids, when known."""
+        if dropped is None and self._follows_rows():
+            if self.overlay or self.stale_formulas:
+                self._rewrite()                      # fn has to look at calculated values
+            left = collect(fn(self._plan()).select(RID)).to_series().cast(pl.UInt32)
+            every = pl.int_range(0, self._total, eager=True, dtype=pl.UInt32)
+            dropped = every.filter(~every.is_in(left.implode()))
+        if dropped is None:
+            self._rewrite(fn, renumber=True)
+        else:
+            n_old = self._total
+
+            def run(lf):                             # (formulas waiting for F9 were just calculated with the old rows)
+                lf = fn(lf)
+                for col, ids in self._move_rows(RowMap(dropped), n_old):
+                    lf = lf.with_columns(pl.when(pl.col(RID).is_in(ids.cast(self._rid_dtype).implode())).then(None)
+                                         .otherwise(pl.col(col)).alias(col))
+                return lf
+            chained, self._defer = getattr(self, "_defer", False), False      # run must happen now, and once
+            try:
+                self._rewrite(run, renumber=True)
+            finally:
+                if chained:
+                    self._defer, self._defer_dirty, self._defer_view = True, False, True
+        if self._formulas_need_f9():
+            self.stale_formulas = True
+
     def delete_rows(self, positions):
         def fn():
             rids = sorted(set(self.rids_at(positions)))
             drop = pl.DataFrame({RID: pl.Series(rids, dtype=self._rid_dtype)}).lazy()
             self.overlay = {k: v for k, v in self.overlay.items() if k[0] not in set(rids)}
-            self._rewrite(lambda lf: lf.join(drop, on=RID, how="anti", maintain_order="left"), renumber=True)
-            self.regions = []
+            self._drop_rows(lambda lf: lf.join(drop, on=RID, how="anti", maintain_order="left"),
+                            pl.Series(rids, dtype=pl.UInt32))
             return len(rids)
         return self._mutate(fn)
 
@@ -989,14 +1163,11 @@ class DiskDocument(Document):
                     return pl.concat([lf, empty], how="vertical")
                 return pl.concat([lf.filter(pl.col(RID) < split_rid), empty, lf.filter(pl.col(RID) >= split_rid)],
                                  how="vertical")
+            total = self._total
             self._rewrite(add, renumber=True)
+            self._move_rows(RowMap(at=total if split_rid is None else split_rid, count=count), total)
             if self.formulas or self.regions:
                 self.stale_formulas = True       # the new rows get their formula values with F9 / save
-            if split_rid is not None:
-                for r in self.regions:          # formulas below move down with their rows
-                    ids = r["rids"]
-                    r["rids"] = ids.to_frame("i").select(pl.when(pl.col("i") >= at).then(pl.col("i") + count)
-                                                         .otherwise(pl.col("i"))).to_series().cast(pl.UInt32)
             return at
         return self._mutate(fn)
 
@@ -1009,17 +1180,14 @@ class DiskDocument(Document):
             self._rebuild_view()
 
     def _keep_rows(self, keep):
-        self._rewrite(lambda lf, k=keep: lf.filter(k), renumber=True)
-        self.regions = []
+        self._drop_rows(lambda lf, k=keep: lf.filter(k))
 
     @recorded
     def remove_duplicates(self, subset=None):
         def fn():
             before = self._total_v
             sub = list(subset or self.columns)        # fixed now: later steps may add columns
-            self._rewrite(lambda lf, sub=sub: lf.unique(subset=sub, keep="first", maintain_order=True),
-                          renumber=True)
-            self.regions = []
+            self._drop_rows(lambda lf, sub=sub: lf.unique(subset=sub, keep="first", maintain_order=True))
             if before is None or self._total_v is None:          # (chained in a refresh: not counted)
                 return 0
             return before - self._total
@@ -1074,6 +1242,18 @@ class DiskDocument(Document):
         return self._mutate(fn)
 
     @recorded
+    def first_row_as_headers(self):
+        def fn():
+            src = self._plan(overlay=True)
+            names = self._names_from_row(collect(src.head(2)))
+            back = dict(zip(self.columns, names))
+            body = src.slice(1).drop(RID).rename(back)
+            typed = typed_texts(lambda e: collect(body.select(e)), collect(body.head(2000)))
+            self.sort_spec, self.filter_text, self._empty_cols = [], "", set()
+            self._rewrite(lambda lf: lf.slice(1).rename(back).with_columns(typed), renumber=True)
+        return self._mutate(fn)
+
+    @recorded
     def rename_column(self, old, new):
         self._need(old)
         def fn():
@@ -1083,9 +1263,9 @@ class DiskDocument(Document):
             import validation
             validation.rename_column(self, old, nm)
             self._add_step(lambda lf, o=old, n=nm: lf.rename({o: n}))
-            import re
-            pat = re.compile(r"\[\s*" + re.escape(old) + r"\s*\]", re.I)
-            fix = lambda t: pat.sub(f"[{nm}]", t) if t else t  # noqa: E731
+            own = self._own_names()
+            sheetlinks.record(self, name=(old, nm))
+            fix = lambda t: rename_column_refs(t, old, nm, own, self.columns)  # noqa: E731
             self.formulas = {(nm if c == old else c): fix(t) for c, t in self.formulas.items()}
             self.formula_deps = {(nm if c == old else c): {nm if d == old else d for d in ds}
                                  for c, ds in self.formula_deps.items()}
@@ -1135,7 +1315,8 @@ class DiskDocument(Document):
 
         def fn():
             before = collect(self._plan().select(pl.col(col).null_count())).item()
-            expr = cast_expr(col, kind, self.schema[col])
+            dtype = self.schema[col]
+            expr = cast_expr(col, kind, dtype, month_order(lambda e: collect(self._plan().select(e)).item(), col, kind, dtype))
             self._keep_errors(self._plan(), col, expr, kind)
             if self.overlay:
                 self._rewrite()
@@ -1151,8 +1332,9 @@ class DiskDocument(Document):
         if not text:
             return None
         cols = [c for c in (cols or self.columns) if c in self.columns]
-        mask = pl.any_horizontal([self._match_expr(c, text, case, whole) for c in cols]).fill_null(False)
-        src = self._source(overlay=True).with_row_index("__pos")
+        sch = self.schema
+        mask = pl.any_horizontal([self._match_expr(c, text, case, whole, sch[c]) for c in cols]).fill_null(False)
+        src = self._source(overlay=True).with_row_index("\x00pos")
 
         total = self.n_rows
 
@@ -1162,7 +1344,7 @@ class DiskDocument(Document):
             lo, size = after + 1, 50_000
             end = total if stop is None else min(stop, total)
             while lo < end:
-                r = collect(src.slice(lo, min(size, end - lo)).filter(mask).select("__pos").head(1))
+                r = collect(src.slice(lo, min(size, end - lo)).filter(mask).select("\x00pos").head(1))
                 if r.height:
                     return int(r.item())
                 lo += size
@@ -1177,7 +1359,7 @@ class DiskDocument(Document):
         row = self._source(overlay=True).slice(pos, 1).collect()
         for c in cols:
             v = row[c][0]
-            sv = "" if v is None else str(v)
+            sv = search_text(v)
             hit = (sv == text if case else sv.lower() == text.lower()) if whole else \
                 (text in sv if case else text.lower() in sv.lower())
             if hit and not (pos == start_pos and start_col in cols and cols.index(c) <= cols.index(start_col)):
@@ -1185,25 +1367,17 @@ class DiskDocument(Document):
         return pos, cols[0]
 
     @recorded
-    def replace_all(self, text, repl, cols=None, case=False, whole=False):
+    def replace_all(self, text, repl, cols=None, case=False, whole=False, visible_only=False):
         def fn():
-            targets = [c for c in (cols or self.columns) if c in self.columns and c not in self.formulas]
-            if not targets:
-                return 0
-            conds, news = {}, []
-            for c in targets:
-                cond, new = replace_expr(c, text, repl, case, whole)
-                conds[c] = cond.sum().alias(c)
-                news.append(new.alias(c))
-            counts = collect(self._plan().select(list(conds.values()))).row(0)
-            total = int(sum(counts))
-            sch = self.schema
-            news = [nw if is_text(sch[c]) or not repl.strip() else nw.cast(sch[c], strict=False)
-                    for c, nw, k in zip(targets, news, counts) if k]
+            total, news = self._replacements(text, repl, cols, case, whole, visible_only,
+                                             lambda ex: collect(self._plan().select(ex)).row(0, named=True))
             if total:
+                changed = {e.meta.output_name() for e in news}
                 if self.overlay:
                     self._rewrite()
                 self._add_step(lambda lf, ex=list(news): lf.with_columns(ex))
+                if self.regions or any(changed & set(d) for d in self.formula_deps.values()):
+                    self.stale_formulas = True             # formulas that use what was replaced: F9 / save
                 if self.filter_text or self.sort_spec:
                     self._rebuild_view()
             return total
@@ -1213,12 +1387,12 @@ class DiskDocument(Document):
     @recorded
     def join(self, other_path, left_key, right_key, how, opts=None):
         if other_path.lower().endswith((".parquet", ".pq")) and opts is None:
-            other = pl.scan_parquet(other_path)          # read as it is (no converted copy needed)
+            other = plain_table(pl.scan_parquet(other_path, glob=False))       # (no converted copy needed)
             if RID in other.collect_schema().names():
                 other = other.drop(RID)
         else:
             other_cache, _ = convert_to_cache(other_path, opts)
-            other = pl.scan_parquet(other_cache).drop(RID)
+            other = pl.scan_parquet(other_cache, glob=False).drop(RID)
 
         def fn():
             o = other
@@ -1227,9 +1401,10 @@ class DiskDocument(Document):
             l_on, r_on = left_key, right_key
             extra = None
             if ldt != rdt:
-                extra = (pl.col(left_key).cast(pl.String).alias("__k__"), pl.col(right_key).cast(pl.String).alias("__k__"))
+                extra = (as_text_expr(pl.col(left_key), ldt).alias("\x00k"),
+                         as_text_expr(pl.col(right_key), rdt).alias("\x00k"))
                 o = o.with_columns(extra[1])
-                l_on = r_on = "__k__"
+                l_on = r_on = "\x00k"
 
             def j(lf):
                 if extra:
@@ -1237,7 +1412,7 @@ class DiskDocument(Document):
                 order = "left" if how in ("left", "inner", "semi", "anti") else "left_right"
                 res = lf.join(o, left_on=l_on, right_on=r_on, how=how, suffix=" (2)", coalesce=True,
                               maintain_order=order)
-                return res.drop("__k__", strict=False)
+                return res.drop("\x00k", strict=False)
             self._rewrite(j, renumber=True)
             self.regions = []
             self.formulas, self.formula_deps = ({k: v for k, v in self.formulas.items() if k in self._schema},
@@ -1256,7 +1431,7 @@ class DiskDocument(Document):
                     tmp = self._external_sort(self._plan(overlay=True), self.sort_spec)
                 finally:
                     self.filter_text = ft
-                lf = pl.scan_parquet(os.path.join(tmp, "*.parquet"))
+                lf = scan_parts(tmp)
                 lf = self._join_overlay(lf) if self.overlay else lf
             else:
                 lf = self._view_scan(overlay=True)
@@ -1270,9 +1445,13 @@ class DiskDocument(Document):
         tmp = _new_path("tmp")
         self.owned.add(tmp)
         self._export_lf(view_only).sink_parquet(tmp, row_group_size=ROW_GROUP)
-        lf = pl.scan_parquet(tmp)
+        lf = pl.scan_parquet(tmp, glob=False)
         total = collect(lf.select(pl.len())).item()
         return lf.collect_schema().names(), total, lambda start, n: lf.slice(start, n).collect()
+
+    def _blank_columns(self) -> set:
+        n = collect(self._plan().select(pl.all().exclude(RID).null_count()))
+        return {c for c in n.columns if n[c][0]}
 
     def export_excel(self, path, view_only=False):
         try:
@@ -1303,7 +1482,7 @@ class DiskDocument(Document):
                 lf.sink_csv(tmp_out, separator=sep)
         os.replace(tmp_out, path)
         self._gc()
-        rows = collect(pl.scan_parquet(path).select(pl.len())).item() if path.lower().endswith((".parquet", ".pq")) \
+        rows = collect(pl.scan_parquet(path, glob=False).select(pl.len())).item() if path.lower().endswith((".parquet", ".pq")) \
             else (self.n_rows if view_only and self.view_path else self._total)
         if not view_only:
             self.path = path

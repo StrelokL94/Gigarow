@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from decimal import ROUND_HALF_UP, Context, Decimal
 
 import polars as pl
 from PySide6.QtCore import QEvent, QPoint, QRect, Qt, QTimer, Signal
@@ -16,8 +17,8 @@ from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPen, 
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QLineEdit
 
 from cellrefs import shift_formula
-from engine import is_numeric
-from formula import col_letter, letters_to_index
+from engine import edit_text, is_numeric
+from formula import BRACKET, col_letter, column_ref, letters_to_index
 from formula_ui import FormulaAssist, can_insert_reference, formula_start
 from i18n import tr
 from ui_kit import THEME
@@ -25,6 +26,7 @@ from ui_kit import THEME
 ROW_H, HDR_H, DEF_W = 22, 40, 100
 _REF = re.compile(r"\$?([A-Z]{1,3})\$?(\d+)(?::\$?([A-Z]{1,3})\$?(\d+))?|(?<![A-Z\[])\$?([A-Z]{1,3}):\$?([A-Z]{1,3})(?![\w(])")
 _NUM = re.compile(r"^-?[\d,]*\.?\d+(e[+-]?\d+)?$", re.I)
+_ROUND = Context(prec=400, rounding=ROUND_HALF_UP)
 
 
 # ------------------------------------------------------------------ number formats (display only)
@@ -32,16 +34,14 @@ def format_number(text: str, fmt: dict | None) -> str:
     if not fmt or fmt.get("kind", "general") == "general" or not text or not _NUM.match(text):
         return text
     try:
-        v = float(text.replace(",", ""))
-    except ValueError:
+        v = Decimal(text.replace(",", ""))              # (exact: long numbers keep their digits, 2.5 becomes 3)
+        k, dec = fmt.get("kind"), int(fmt.get("dec", 2))
+        if k == "scientific":
+            return f"{float(v):.{dec}E}"
+        v = _ROUND.quantize(v * 100 if k == "percent" else v, Decimal(1).scaleb(-dec))
+    except ArithmeticError:
         return text
-    k, dec = fmt.get("kind"), int(fmt.get("dec", 2))
-    if k == "percent":
-        s = f"{v * 100:,.{dec}f}"
-    elif k == "scientific":
-        return f"{v:.{dec}E}"
-    else:
-        s = f"{v:,.{dec}f}" if fmt.get("sep", True) else f"{v:.{dec}f}"
+    s = f"{v:,.{dec}f}" if k == "percent" or fmt.get("sep", True) else f"{v:.{dec}f}"
     if k == "percent":
         return s + "%"
     if k == "currency":
@@ -223,6 +223,7 @@ class GridView(QAbstractScrollArea):
         self.point_cell = None
         self.hover_handle = False
         self._page = None
+        self._exact = (None, -1, [])     # the selected row with all digits (see entry_text)
         self._sized = False
         self.editor = CellEditor(self)
         self.editor.finished.connect(self._editor_finished)
@@ -530,6 +531,16 @@ class GridView(QAbstractScrollArea):
             cache[key] = f
         return f
 
+    def _fitted(self, txt, width, font, number):
+        """What of a text fits into a cell: numbers are never cut (that would be another number) but shown as ###."""
+        if "\n" in txt or "\r" in txt:
+            txt = " ".join(txt.splitlines())
+        fm = self.fm if font is self.f_cell else QFontMetrics(font)
+        if fm.horizontalAdvance(txt) <= width:
+            return txt
+        return "#" * max(1, width // max(1, fm.horizontalAdvance("#"))) if number else \
+            fm.elidedText(txt, Qt.ElideRight, width)
+
     def _cf_page_styles(self, pg):
         cf = getattr(self, "_cf", None)
         if not cf:
@@ -585,7 +596,16 @@ class GridView(QAbstractScrollArea):
         if not (0 <= pos < self.doc.n_rows and 0 <= c < self.doc.n_cols):
             return ""
         f = self.doc.formula_at(self.doc.rid_at(pos), self.doc.columns[c])
-        return f if f else self.cell_text(pos, c)
+        if f:
+            return f
+        busy = getattr(self.main, "_busy", False) and getattr(self.main, "_busy_doc", None) in (None, self.doc)
+        if busy or not self.doc.schema[self.doc.columns[c]].is_float():
+            return self.cell_text(pos, c)
+        pg = self.page()                           # the grid rounds long decimals; here all digits, like Excel
+        if self._exact[0] is not pg or self._exact[1] != pos:
+            self._exact = (pg, pos, self.doc.get_block(pos, 1, edit_text)[0])
+        rows = self._exact[2]
+        return rows[0][c] if rows else ""
 
     def auto_size(self, cols=None, force=False):
         pg = self.page()
@@ -786,12 +806,10 @@ class GridView(QAbstractScrollArea):
                     right = numeric[c] or (fmt is not None and _NUM.match(row[c] or "") is not None)
                     al = st.get("align") if st else None
                     p.setPen(err if is_err else (QColor(st["fg"]) if st and st.get("fg") else tc))
-                    p.setFont(self._font_for(st))
+                    font = self._font_for(st)
+                    p.setFont(font)
                     rect = QRect(x + 4, y, w - 8, self.rh)
-                    tw = self.fm.horizontalAdvance(txt)
-                    if tw > w - 8:
-                        txt = "#" * max(1, (w - 8) // max(1, self.fm.horizontalAdvance("#"))) if right and not is_err \
-                            else self.fm.elidedText(txt, Qt.ElideRight, w - 8)
+                    txt = self._fitted(txt, w - 8, font, right and not is_err)
                     horiz = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(al) \
                         or (Qt.AlignRight if right else Qt.AlignLeft)
                     p.drawText(rect, horiz | Qt.AlignVCenter, txt)
@@ -932,18 +950,19 @@ class GridView(QAbstractScrollArea):
         local = self.slot_of(pos)
         if local is None or not (0 <= local < len(pg[2])):
             return
-        txt = format_number(pg[2][local][c], self.formats.get(self.doc.columns[c]))
+        raw, fmt = pg[2][local][c], self.formats.get(self.doc.columns[c])
+        txt = format_number(raw, fmt)
         if not txt:
             return
         r = self.cell_rect(pos, c)
-        right = is_numeric(self.doc.schema[self.doc.columns[c]])
+        right = is_numeric(self.doc.schema[self.doc.columns[c]]) or (fmt is not None and _NUM.match(raw) is not None)
         st = self._page_styles(pg).get((local, c))
         if st and st.get("bg"):
             p.fillRect(r.adjusted(0, 0, -1, -1), QColor(st["bg"]))
         p.setPen(QColor(st["fg"]) if st and st.get("fg") else QColor(THEME["text"]))
-        p.setFont(self._font_for(st))
-        if self.fm.horizontalAdvance(txt) > r.width() - 8:
-            txt = self.fm.elidedText(txt, Qt.ElideRight, r.width() - 8)
+        font = self._font_for(st)
+        p.setFont(font)
+        txt = self._fitted(txt, r.width() - 8, font, right and not txt.startswith("#"))
         horiz = {"left": Qt.AlignLeft, "center": Qt.AlignHCenter, "right": Qt.AlignRight}.get(st.get("align") if st else None) \
             or (Qt.AlignRight if right else Qt.AlignLeft)
         p.drawText(r.adjusted(4, 0, -4, 0), horiz | Qt.AlignVCenter, txt)
@@ -1057,7 +1076,7 @@ class GridView(QAbstractScrollArea):
                 p.drawText(QRect(right - 10, top_h, 10, hh - top_h - 2), Qt.AlignCenter,
                            "▼" if sort[name] else "▲")
                 right -= 12
-            if fb is None and (f"[{name}]" in filt or (filt and re.search(rf"\b{re.escape(col_letter(c))}\b", filt))):
+            if fb is None and (column_ref(name) in filt or (filt and re.search(rf"\b{re.escape(col_letter(c))}\b", filt))):
                 p.setPen(QColor(t["accent"]))
                 p.drawText(QRect(right - 10, top_h, 10, hh - top_h - 2), Qt.AlignCenter, "⏷")
                 right -= 12
@@ -1073,7 +1092,7 @@ class GridView(QAbstractScrollArea):
                 p.drawText(QRect(left, top_h, 14, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, "ƒ")
                 left += fm_hdr.horizontalAdvance("ƒ ")
             p.setPen(QColor("#ffffff") if (tcol is not None and not sel) else QColor(t["header_sel_text"] if sel else t["text"]))
-            label = fm_hdr.elidedText(name, Qt.ElideRight, max(8, right - left))
+            label = fm_hdr.elidedText(" ".join(name.splitlines()), Qt.ElideRight, max(8, right - left))
             p.drawText(QRect(left, top_h, right - left, hh - top_h - 2), Qt.AlignVCenter | Qt.AlignLeft, label)
             p.setPen(QColor(t["grid"]))
             p.drawLine(x + w - 1, 4, x + w - 1, hh - 4)
@@ -1245,7 +1264,7 @@ class GridView(QAbstractScrollArea):
         same_order = getattr(doc, "view_idx", None) is None and not doc.sort_spec and not doc.filter_text
         out = []
         body = re.sub(r'"[^"]*"', lambda m: " " * len(m.group(0)), text)
-        body = re.sub(r"\[[^\]]*\]", lambda m: " " * len(m.group(0)), body)
+        body = re.sub(BRACKET, lambda m: " " * len(m.group(0)), body)
         for m in _REF.finditer(body.upper()):
             if m.group(5):
                 c0, c1 = letters_to_index(m.group(5)), letters_to_index(m.group(6))
@@ -1887,12 +1906,27 @@ class GridView(QAbstractScrollArea):
         hr = self.handle_rect()
         if self.mode == "cells" and hr is not None and hr.adjusted(-3, -3, 3, 3).contains(pos):
             r0, c0, r1, c1 = self.block()
-            if r1 < self.doc.n_rows - 1:
-                self.main.do_fill((r0, c0, r1, c1), (r0, c0, self.doc.n_rows - 1, c1))
+            last = self._fill_end(r1, c0, c1)
+            if r1 < last:
+                self.main.do_fill((r0, c0, r1, c1), (r0, c0, last, c1))
             return
         if area == "cell":
             self.set_selection((r, c), ensure=False)
             self.start_edit(enter_mode=False)
+
+    def _fill_end(self, r1, c0, c1):
+        """How far a double-click on the fill handle fills: as far as the rows go. A sheet made here has empty rows
+        after them: there the filled cells of the column beside count, like Excel."""
+        doc = self.doc
+        if not getattr(doc, "growable", False):
+            return doc.n_rows - 1
+        for c in (c0 - 1, c1 + 1):
+            if 0 <= c < doc.n_cols:
+                below = doc.nonempty_mask(c).slice(r1 + 1)
+                n = int(below.arg_min()) if not below.all() else below.len()
+                if n:
+                    return r1 + n
+        return r1
 
     def _wheel(self, e):
         dy = e.angleDelta().y()
@@ -1906,7 +1940,11 @@ class GridView(QAbstractScrollArea):
             self.horizontalScrollBar().setValue(self.hx - int(d / 120 * 60))
             return
         if dy:
-            steps = int(dy / 120 * 3) or (1 if dy > 0 else -1)
+            # a touchpad sends many small steps: what is less than a row is kept for the next one
+            rest = getattr(self, "_wheel_rest", 0.0)
+            rest = (rest if rest * dy > 0 else 0.0) + dy / 120 * 3
+            steps = int(rest)
+            self._wheel_rest = rest - steps
             self.verticalScrollBar().setValue(self.top - steps)
 
     def set_zoom(self, z):

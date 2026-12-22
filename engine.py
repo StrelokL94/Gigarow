@@ -11,21 +11,25 @@ formulas, group-by, find, join) is executed by Polars on all CPU cores.
 from __future__ import annotations
 
 import codecs
+import dataclasses
 import cellstyle
 import lookupindex
+import sheetlinks
 import io
 import csv
 import datetime as _dt
 import os
 import re
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import polars as pl
 
 from formula import FormulaError, compile_formula, is_spill_formula, shown_formula, spill_owner, spill_part
 from recipes import recorded
-from cellrefs import has_relative_rows, remap_columns, shared_key, shift_formula
+from cellrefs import (REF_ERROR, RowMap, has_relative_rows, remap_columns, remap_rows, rename_column_refs,
+                      shared_key, shift_formula)
 
 RID = "__rid__"
 MAX_UNDO = 30
@@ -48,6 +52,44 @@ AGG_FUNCS = {
     "Last": lambda e: e.last(),
 }
 ROWS_COL = "(number of rows)"
+_AS_FLOAT = "\x00float"
+
+
+def agg_exprs(fn, col, dtype, name) -> list:
+    """The expressions for one total of a column. Text is read as numbers for sums and averages, and empty texts do not
+    count. A sum of whole numbers comes with a second one as decimals: over 9.2e18 it does not fit (see fit_sums)."""
+    x = pl.col(col)
+    if is_text(dtype):
+        if fn in ("Sum", "Average", "Median", "Std dev"):
+            from formula import _textnum
+            x = _textnum(x)
+        elif fn not in ("First", "Last"):
+            x = pl.when(x.cast(pl.String) != "").then(x)
+    elif fn == "Sum" and dtype.is_temporal() and dtype != pl.Duration:
+        raise FormulaError(f"“{col}” holds dates: they can be counted, but not added.")
+    elif fn == "Sum" and dtype.is_integer():
+        whole = x if dtype in (pl.UInt64, pl.Int128) else x.cast(pl.Int64)
+        return [whole.sum().alias(name), x.cast(pl.Float64).sum().alias(name + _AS_FLOAT)]
+    return [AGG_FUNCS[fn](x).alias(name)]
+
+
+def fit_sums(df: pl.DataFrame) -> pl.DataFrame:
+    """Sums that are too large for a whole number become decimal numbers (they would come out negative)."""
+    for c in [c for c in df.columns if c.endswith(_AS_FLOAT)]:
+        if (df[c].abs().max() or 0) > 9.2e18:
+            df = df.with_columns(df[c].alias(c[:-len(_AS_FLOAT)]))
+        df = df.drop(c)
+    return df
+
+
+def no_empty_text_expr(col, dtype) -> pl.Expr:
+    """Empty text and empty cells look the same: as a group they are one."""
+    x = pl.col(col)
+    return pl.when(x.cast(pl.String) != "").then(x).alias(col) if is_text(dtype) else x
+
+
+def no_empty_text(lf, cols, schema):
+    return lf.with_columns([no_empty_text_expr(c, schema[c]) for c in dict.fromkeys(cols) if is_text(schema[c])])
 
 JOIN_HOWS = {
     "Left – keep every row of this sheet": "left",
@@ -69,14 +111,31 @@ def fmt_value(v) -> str:
             return "NaN"
         if v in (float("inf"), float("-inf")):
             return "#DIV/0!"
-        if v.is_integer() and abs(v) < 1e15:
+        a = abs(v)
+        if v.is_integer() and a < 1e15:
             return str(int(v))
+        if 1e6 <= a < 1e15:                     # 10 digits would cut the cents off an amount over 100 million
+            return f"{v:.{min(4, 15 - len(str(int(a))))}f}".rstrip("0").rstrip(".")
         return f"{v:.10g}"
     if isinstance(v, _dt.datetime):
         return v.strftime("%Y-%m-%d %H:%M:%S") if not v.microsecond else v.isoformat(sep=" ")
     if isinstance(v, _dt.date):
         return v.isoformat()
     return str(v)
+
+
+def exact_text(v) -> str:
+    """The value with all its digits (fmt_value rounds long decimals for the screen): for copying and storing."""
+    if isinstance(v, float) and v == v and abs(v) != float("inf") and not (v.is_integer() and abs(v) < 1e15):
+        return repr(v)
+    return fmt_value(v)
+
+
+def edit_text(v) -> str:
+    """What the formula bar and the cell editor show: 15 digits, like Excel."""
+    if isinstance(v, float) and v == v and abs(v) != float("inf") and not (v.is_integer() and abs(v) < 1e15):
+        return f"{v:.15g}"
+    return fmt_value(v)
 
 
 def as_text_series(ser: pl.Series) -> pl.Series:
@@ -93,6 +152,8 @@ def as_text_series(ser: pl.Series) -> pl.Series:
     if t == pl.Boolean:
         return pl.select(pl.when(ser).then(pl.lit("TRUE")).when(~ser).then(pl.lit("FALSE"))
                          .otherwise(pl.lit(None, pl.String)).alias(ser.name)).to_series()
+    if isinstance(t, pl.Datetime):
+        return ser.cast(pl.String, strict=False).str.replace(r"\.0+$", "")
     return ser.cast(pl.String, strict=False)
 
 
@@ -105,6 +166,8 @@ def as_text_expr(e: pl.Expr, dtype) -> pl.Expr:
     t = e.cast(pl.String, strict=False)
     if dtype.is_float():
         t = t.str.replace(r"^(-?\d+)\.0$", "${1}")
+    elif isinstance(dtype, pl.Datetime):
+        t = t.str.replace(r"\.0+$", "")
     return t
 
 
@@ -116,6 +179,64 @@ def is_text(dtype) -> bool:
     return dtype == pl.String or dtype == pl.Categorical
 
 
+def bytes_text(b) -> str:
+    """Bytes as text, or as 0xff00 when they are none (a picture, a hash)."""
+    try:
+        s = bytes(b).decode("utf-8")
+    except UnicodeDecodeError:
+        return "0x" + bytes(b).hex()
+    return "0x" + bytes(b).hex() if re.search(r"[\x00-\x08\x0e-\x1f]", s) else s
+
+
+def _json_text(name, dtype) -> pl.Expr:
+    if "Binary" in str(dtype) or "Object" in str(dtype):          # (Polars cannot write these as JSON)
+        return pl.col(name).map_elements(lambda v: str(v.to_list() if isinstance(v, pl.Series) else v),
+                                         return_dtype=pl.String)
+    x = pl.struct(pl.col(name).alias("x")).struct.json_encode().str.strip_prefix('{"x":').str.strip_suffix("}")
+    return pl.when(pl.col(name).is_not_null()).then(x)
+
+
+def plain_exprs(schema) -> tuple[list, str]:
+    """Parquet files and databases have more column types than a sheet can calculate with: the conversions for them
+    (lists as text, times without their time zone …) and a note about it."""
+    out, zones, texts = [], {}, []
+    for c, t in dict(schema).items():
+        x = pl.col(c)
+        if isinstance(t, pl.Datetime) and t.time_zone:
+            e = x.dt.replace_time_zone(None)
+            zones.setdefault(t.time_zone, []).append(c)
+        elif t == pl.Null or isinstance(t, (pl.Categorical, pl.Enum)):
+            e = x.cast(pl.String)
+        elif t == pl.Duration:                                    # 53:07:09, as Excel shows [h]:mm:ss
+            s = x.dt.total_seconds().abs()
+            e = pl.format("{}{}:{}:{}", pl.when(x.dt.total_microseconds() < 0).then(pl.lit("-")).otherwise(pl.lit("")),
+                          (s // 3600).cast(pl.String).str.zfill(2), (s // 60 % 60).cast(pl.String).str.zfill(2),
+                          (s % 60).cast(pl.String).str.zfill(2))
+            texts.append(c)
+        elif t == pl.Binary:
+            e = x.map_elements(bytes_text, return_dtype=pl.String)
+            texts.append(c)
+        elif t.is_nested() or t == pl.Object:
+            e = _json_text(c, t)
+            texts.append(c)
+        else:
+            continue
+        out.append(e.alias(c))
+
+    def names(cols):
+        return ", ".join(cols[:5]) + (" …" if len(cols) > 5 else "")
+    notes = [f"The times of {names(cols)} are in the time zone {z}." for z, cols in zones.items()]
+    if texts:
+        notes.append(f"Shown as text: {names(texts)}.")
+    return out, " ".join(notes)
+
+
+def plain_table(t):
+    """The DataFrame or LazyFrame with column types a sheet can work with."""
+    exprs, _ = plain_exprs(t.collect_schema())
+    return t.with_columns(exprs) if exprs else t
+
+
 # --------------------------------------------------------------------------- loading
 @dataclass
 class LoadOptions:
@@ -125,6 +246,7 @@ class LoadOptions:
     encoding: str | None = None       # None = auto (utf8 / windows-1252)
     decimal_comma: bool = False
     parse_dates: bool = True
+    day_first: bool | None = None     # 01/02/2024 is 1 February. None = the values tell, else as on this computer
 
 
 def _sample(path, n=1 << 20) -> bytes:
@@ -135,13 +257,43 @@ def _sample(path, n=1 << 20) -> bytes:
 def detect_encoding(raw: bytes) -> str:
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf8-lossy"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):       # "Unicode text" of Excel, exports of SQL Server ...
+        return "utf-16"
     try:
         raw.decode("utf-8")
         return "utf8-lossy"
     except UnicodeDecodeError as e:
         if e.start >= len(raw) - 4:      # cut in the middle of a character
             return "utf8-lossy"
+        if not raw[:e.start].isascii():  # real UTF-8 letters before it: a UTF-8 file with a damaged character
+            return "utf8-lossy"
         return "windows-1252"
+
+
+BAD_CHARS_NOTE = ("Some characters in this file are damaged (they are not valid UTF-8) and are shown as \ufffd. If many "
+                  "are, open it with File ▸ Open with options and choose another encoding.")
+
+
+def late_encoding(path) -> str | None:
+    """detect_encoding() looks at the start of a file. This reads all of a file that turned out not to be valid
+    UTF-8 further down and tells how to read it: windows-1252 when everything before was plain ASCII, utf8-lossy
+    when it is UTF-8 with some damaged characters. None: it is valid UTF-8 after all."""
+    dec, plain = codecs.getincrementaldecoder("utf-8")(), True
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(16 << 20)
+            try:
+                dec.decode(chunk, final=not chunk)
+            except UnicodeDecodeError as e:
+                return "windows-1252" if plain and e.object[:e.start].isascii() else "utf8-lossy"
+            if not chunk:
+                return None
+            plain = plain and chunk.isascii()
+
+
+def polars_encoding(enc: str) -> str:
+    """Bytes that do not exist in an encoding become \ufffd instead of an error that stops the file from opening."""
+    return enc if enc.startswith("utf8") or enc.endswith("-lossy") else enc + "-lossy"
 
 
 def sniff_delimiter(text: str) -> str:
@@ -183,7 +335,7 @@ def peek_columns(path):
     raw = _sample(path, 1 << 16)
     enc = detect_encoding(raw)
     sep = sniff_delimiter(raw.decode("utf-8" if "utf8" in enc else enc, errors="replace"))
-    return pl.read_csv(path, n_rows=20, separator=sep, encoding=enc, truncate_ragged_lines=True,
+    return pl.read_csv(path, n_rows=20, separator=sep, encoding=polars_encoding(enc), truncate_ragged_lines=True,
                        infer_schema=False).columns
 
 
@@ -206,9 +358,9 @@ def _preview_bytes(path: str, enc: str, limit: int = PREVIEW_BYTES) -> bytes | N
 
 
 def _head_bytes(path, rows, cap=96_000_000):
-    """The first `rows` lines of a file (whole lines only, at most `cap` bytes)."""
+    """The first `rows` lines of a file or of bytes (whole lines only, at most `cap` bytes)."""
     out, n, size = [], 0, 0
-    with open(path, "rb") as f:
+    with (io.BytesIO(path) if isinstance(path, bytes) else open(path, "rb")) as f:
         while True:
             line = f.readline(cap)         # a limit, so a file without line breaks cannot fill the memory
             if not line:
@@ -224,47 +376,281 @@ def _head_bytes(path, rows, cap=96_000_000):
 def sample_rows(src, sep=","):
     """How many rows to sample: more for narrow files, fewer for very wide ones."""
     try:
-        with open(src, "rb") as f:
+        with (io.BytesIO(src) if isinstance(src, bytes) else open(src, "rb")) as f:
             ncols = max(1, f.readline().count(sep.encode()) + 1)
     except Exception:  # noqa: BLE001
         ncols = 50
     return int(min(200_000, max(20_000, 6_000_000 // ncols))), ncols
 
 
+def code_columns(head: bytes, kw, whole=False) -> list:
+    """Columns of digits where some have leading zeros (postcodes, account numbers: 01234). They are opened as text,
+    as numbers the zeros would be gone – also in the file when it is saved. whole: head is all of the data."""
+    base = {k: kw[k] for k in ("separator", "has_header", "encoding", "truncate_ragged_lines") if k in kw}
+    if len(head) >= 1 << 20 and not whole:       # a sample: its last line may be cut in the middle
+        head = head[:head.rfind(b"\n") + 1] or head
+    try:
+        df = pl.read_csv(io.BytesIO(head), infer_schema=False, **base)
+        if not df.height:
+            return []
+        x = pl.all().str.strip_chars()
+        zeros = df.select(x.str.contains(r"^0\d+$").any()).row(0)
+        digits = df.select((x.str.contains(r"^\d*$")).all()).row(0)
+        return [c for c, z, d in zip(df.columns, zeros, digits) if z and d]
+    except Exception:  # noqa: BLE001  (only a help: the file is opened anyway)
+        return []
+
+
+def _number_text(c):
+    return pl.col(c).str.strip_chars_start()
+
+
+def _zero_led(c):
+    """01234: digits with a zero in front, a code rather than a number."""
+    return _number_text(c).str.starts_with("0") & (_number_text(c).str.len_bytes() > 1)
+
+
+def _codes_anywhere(scan, schema) -> list:
+    """The whole-number columns that hold a code like 01234 somewhere (reads all of the data)."""
+    ints = [c for c, t in schema.items() if t.is_integer()]
+    try:
+        got = stream(scan(dict.fromkeys(schema, pl.String)).select([_zero_led(c).any().alias(c) for c in ints]))
+        return [c for c in ints if got[c][0]]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def read_exact(scan, schema: dict, run):
+    """run(the data) where scan(schema) -> LazyFrame reads a text file. The types were guessed from its first rows;
+    a code with leading zeros further down (01234) would silently become the number 1234. So whole numbers are read
+    as text and converted on the way, which stops at such a code; its column is then read as text (`schema` is
+    updated). Costs about a tenth of the reading time, and no extra pass over the file."""
+    while True:
+        ints = {c: t for c, t in schema.items() if t.is_integer()}
+        lf = scan({c: pl.String if c in ints else t for c, t in schema.items()})
+        if ints:
+            lf = lf.with_columns([pl.when(_zero_led(c)).then(pl.lit("code")).when(_number_text(c) == "").then(None)
+                                  .otherwise(_number_text(c)).cast(t, strict=True).alias(c) for c, t in ints.items()])
+        try:
+            return run(lf)
+        except Exception:
+            codes = _codes_anywhere(scan, schema)
+            if not codes:
+                raise
+            schema.update(dict.fromkeys(codes, pl.String))
+
+
+def stream(lf: pl.LazyFrame) -> pl.DataFrame:
+    return lf.collect(engine="streaming")
+
+
+def read_csv_data(data: bytes, **kw) -> pl.DataFrame:
+    """pl.read_csv for small tables (clipboard, web pages) that keeps the zeros of codes like 01234."""
+    codes = code_columns(data, kw, whole=True)
+    if codes:
+        kw["schema_overrides"] = dict.fromkeys(codes, pl.String)
+    return pl.read_csv(io.BytesIO(data), **kw)
+
+
+def _record_end(data: bytes, at: int, quotes: int, start: int):
+    """The end of the first record that ends behind position `at` (a line break in quotes is part of the text).
+    quotes: the quote signs before `start`. Returns (end or 0, quote signs before it)."""
+    quotes += data.count(b'"', start, at)
+    while True:
+        end = data.find(b"\n", at) + 1
+        if not end:
+            return 0, quotes
+        quotes += data.count(b'"', at, end)
+        if quotes % 2 == 0:
+            return end, quotes
+        at = end
+
+
+_PART = 1 << 19                    # bytes of a sample one core looks at
+
+
+def _infer_types(head: bytes, rows, base) -> dict:
+    """{column: type} from the first rows of a file. Polars looks at them with one core: a large sample is cut into
+    parts that are looked at side by side."""
+    def one(data, n):
+        return pl.read_csv(io.BytesIO(data), infer_schema_length=n, try_parse_dates=False, **base)
+    parts = min(os.cpu_count() or 1, len(head) // _PART, 16)
+    if parts > 1:
+        first, quotes = _record_end(head, 0, 0, 0) if base.get("has_header", True) else (0, 0)
+        cuts = [first]
+        for i in range(1, parts):
+            end, quotes = _record_end(head, max(len(head) * i // parts, cuts[-1]), quotes, cuts[-1])
+            if not end or end >= len(head):
+                break
+            cuts.append(end)
+        cuts.append(len(head))
+        try:
+            with ThreadPoolExecutor(parts) as pool:
+                dfs = list(pool.map(lambda i: one(head[:first] + head[cuts[i]:cuts[i + 1]], None), range(len(cuts) - 1)))
+            if all(d.columns == dfs[0].columns for d in dfs):
+                out, plain = {}, {pl.Int64, pl.Float64, pl.String, pl.Boolean}
+                for c in dfs[0].columns:
+                    seen = {d.schema[c] for d in dfs if d.get_column(c).null_count() < d.height}     # (empty tells nothing)
+                    if not seen <= plain:
+                        break
+                    out[c] = seen.pop() if len(seen) == 1 else pl.Float64 if seen == {pl.Int64, pl.Float64} else pl.String
+                else:
+                    return out
+        except Exception:  # noqa: BLE001  (looked at in one piece instead)
+            pass
+    return dict(one(head, rows).schema)
+
+
 def fast_schema(src, kw, parse_dates=True, rows=None):
     """Cheap schema guess: types from the first `rows` lines (fast), date columns found on a tiny sample
     only (date sniffing is single-threaded and very slow on wide files). Returns None to use normal inference."""
     base = {k: kw[k] for k in ("separator", "has_header", "encoding", "truncate_ragged_lines", "decimal_comma") if k in kw}
-    if not isinstance(src, str):
-        return None
     try:
         if rows is None:
             rows = sample_rows(src, kw.get("separator", ","))[0]
         head = _head_bytes(src, rows)
-        sch = dict(pl.read_csv(io.BytesIO(head), infer_schema_length=rows, try_parse_dates=False, **base).schema)
+        sch = _infer_types(head, rows, base)
         if parse_dates and any(t == pl.String for t in sch.values()):
             small = _head_bytes(src, 300)
             for c, t in pl.read_csv(io.BytesIO(small), infer_schema_length=300, try_parse_dates=True, **base).schema.items():
                 if t in (pl.Date, pl.Datetime) and sch.get(c) == pl.String:
                     sch[c] = t
+        for c in code_columns(head, base):
+            sch[c] = pl.String
         return sch
     except Exception:  # noqa: BLE001
         return None
 
 
-def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = None):
-    """Read CSV/TSV/Parquet with all cores. Returns (DataFrame, info dict). n_rows: preview only."""
+_DMY = re.compile(r"^(?!\d\.\d+\.\d\d(?!\d)|\d\d\.\d\.\d\d(?!\d))\d{1,2}([-/.])\d{1,2}\1(\d{4}|\d{2})"      # (1.5.20 is a version)
+                  r"(?:([ T])\d{1,2}:\d{2}(:\d{2})?( [AaPp][Mm])?)?$")
+
+
+WIDE = 64                    # how many values more than column titles a row may have
+LONG_ROWS_NOTE = ("Some rows have more values than there are column titles. The values without a title are in the new "
+                  "columns at the end ({}).")
+
+
+def is_long_row_error(e, has_header=True) -> bool:
+    return "more fields than defined" in str(e) or not has_header and "not found in CSV" in str(e)
+
+
+def wide_start(f, sep: str, has_header=True):
+    """For a file with rows that are longer than its first line (Polars would leave out what does not fit). f: the open
+    file. Returns (the first line with WIDE more columns, the names of those); f is then at the second line."""
+    import csv
+    first = f.readline()
+    while first.count(b'"') % 2:                       # a title with a line break in it
+        more = f.readline()
+        if not more:
+            break
+        first += more
+    body = first.rstrip(b"\r\n")
+    names = next(csv.reader([body.decode("latin-1")], delimiter=sep), [])
+    if has_header:
+        have, extra, i = {n.strip().lower() for n in names}, [], len(names)
+        while len(extra) < WIDE:
+            i += 1
+            if f"column{i}" not in have:
+                extra.append(f"Column{i}")
+    s = sep.encode()
+    if has_header:
+        return body + s + s.join(x.encode() for x in extra) + (first[len(body):] or b"\n"), extra
+    start = body + s * WIDE + (first[len(body):] or b"\n")
+    return start, pl.read_csv(io.BytesIO(start), has_header=False, separator=sep, encoding="utf8-lossy",
+                              infer_schema=False).columns[len(names):]           # (their names as Polars gives them)
+
+
+def _holds_something(c):
+    return (pl.col(c).cast(pl.String).str.strip_chars() != "").any()
+
+
+def date_columns(small: bytes, kw, day_first=None) -> dict:
+    """Columns with dates like 31/01/24 and 01/31/2024, which Polars reads as the year 24 or not at all, as
+    {column: (format with the day first, format with the month first, has a time, Polars can read them itself)}. None
+    instead: no dates although Polars takes them for some (1.5.2). small: the first lines."""
+    from formula import DAY_FIRST
+    day_first = DAY_FIRST if day_first is None else day_first
+    base = {k: kw[k] for k in ("separator", "has_header", "encoding") if k in kw}
+    base["truncate_ragged_lines"] = True
+    out = {}
+    try:
+        df = pl.read_csv(io.BytesIO(small), infer_schema=False, **base)
+        native = pl.read_csv(io.BytesIO(small), infer_schema_length=300, try_parse_dates=True, **base).schema
+        for c in df.columns:
+            vals = [v.strip() for v in df.get_column(c).drop_nulls().head(300).to_list() if v.strip()]
+            shapes = {m and (m.group(1), len(m.group(2)), m.group(3), bool(m.group(4)), bool(m.group(5)))
+                      for m in map(_DMY.match, vals)}
+            own = native.get(c) == pl.Date or isinstance(native.get(c), pl.Datetime)
+            if len(shapes) != 1 or None in shapes:
+                if own and not all(re.match(r"\d{4}|\d{1,2}[-/.]\d{1,2}[-/.]\d{4}", v) for v in vals):
+                    out[c] = None
+                continue
+            (sep, ylen, gap, secs, half), = shapes
+            own = own and ylen == 4 and day_first and not half          # Polars reads these well, and faster
+            t = "" if not gap else gap + ("%I" if half else "%H") + ":%M" + (":%S" if secs else "") + (" %p" if half else "")
+            y = "%Y" if ylen == 4 else "%y"
+            out[c] = (f"%d{sep}%m{sep}{y}{t}", f"%m{sep}%d{sep}{y}{t}", bool(gap), own)
+    except Exception:  # noqa: BLE001  (only a help: they stay text)
+        return {}
+    return out
+
+
+def date_exprs(lf: pl.LazyFrame, columns: dict, day_first=None, found=None) -> list:
+    """The conversions for date_columns() (read as text): only the columns where every value of the file fits. Whether
+    the day or the month comes first is decided by all of the values, else by day_first (None: as on this computer).
+    found: gets {column: [day first, sure]}."""
+    from formula import DAY_FIRST
+    day_first = DAY_FIRST if day_first is None else day_first
+    todo = {c: v[:3] for c, v in columns.items() if v}
+    if not todo:
+        return []
+
+    def parsed(c, fmt, timed):
+        s = pl.col(c).str.strip_chars()
+        d = s.str.to_datetime(fmt, strict=False, time_unit="us") if timed else s.str.to_date(fmt, strict=False)
+        # two digits: 2000-2029 and 1930-1999, like Excel
+        return pl.when(d.dt.year() >= 2030).then(d.dt.offset_by("-100y")).otherwise(d) if "%y" in fmt else d
+    got = stream(lf.select([x for i, (c, (dmy, mdy, timed)) in enumerate(todo.items()) for x in (
+        (pl.col(c).str.strip_chars() != "").sum().alias(f"n{i}"), parsed(c, dmy, timed).count().alias(f"d{i}"),
+        parsed(c, mdy, timed).count().alias(f"m{i}"))])).row(0, named=True)
+    out = []
+    for i, (c, (dmy, mdy, timed)) in enumerate(todo.items()):
+        day, month = got[f"d{i}"] == got[f"n{i}"], got[f"m{i}"] == got[f"n{i}"]
+        if day or month:
+            first = day and (day_first or not month)
+            out.append(parsed(c, dmy if first else mdy, timed).alias(c))
+            if found is not None:
+                found[c] = [first, day != month]
+    return out
+
+
+def sure_dates(lf: pl.LazyFrame, columns: dict, found: dict):
+    """Completes `found` (see date_exprs) for the columns Polars read itself, with the day first."""
+    own = [c for c, v in columns.items() if v and v[3] and c not in found and lf.collect_schema().get(c) != pl.String]
+    if own:
+        got = stream(lf.select([(pl.col(c).dt.day() > 12).any().alias(f"c{i}") for i, c in enumerate(own)])).row(0)
+        found.update({c: [True, bool(g)] for c, g in zip(own, got)})
+
+
+def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = None, _wide=False):
+    """Read CSV/TSV/Parquet with all cores. Returns (DataFrame, info dict). n_rows: preview only. _wide: some rows
+    have more values than the first line."""
     opts = opts or LoadOptions()
     info = {"separator": ",", "encoding": "utf8", "note": ""}
     if path.lower().endswith((".parquet", ".pq")):
-        return pl.read_parquet(path, n_rows=n_rows), info
+        df = pl.read_parquet(path, n_rows=n_rows, glob=False)
+        plain, info["note"] = plain_exprs(df.schema)
+        return df.with_columns(plain), info
     raw = _sample(path)
     enc = opts.encoding or detect_encoding(raw)
     sep = opts.separator or sniff_delimiter(raw.decode("utf-8" if "utf8" in enc else enc, errors="replace"))
     info.update(separator=sep, encoding=enc)
+    # guessed from the start of the file: read it strictly, so that other characters further down are noticed
+    guessed = not opts.encoding and enc == "utf8-lossy"
     kw = dict(
-        separator=sep, has_header=opts.has_header, encoding=enc, low_memory=False,
-        truncate_ragged_lines=True, try_parse_dates=opts.parse_dates and not opts.all_text,
+        separator=sep, has_header=opts.has_header, encoding="utf8" if guessed else polars_encoding(enc), low_memory=False,
+        truncate_ragged_lines=True, try_parse_dates=opts.parse_dates and not opts.all_text, glob=False,
     )
     if n_rows:
         kw["n_rows"] = n_rows
@@ -275,9 +661,39 @@ def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = 
     if opts.decimal_comma and sep != ",":
         kw["decimal_comma"] = True
     src = path
+    if enc.startswith("utf-16") and not n_rows:           # (its line ends are not single bytes: no reading by lines)
+        with open(path, "rb") as f:
+            src = f.read().decode(enc, errors="replace").lstrip("\ufeff").encode("utf-8")
+        kw["encoding"] = "utf8-lossy"
+    extra = []
+    if _wide:
+        with (io.BytesIO(src) if isinstance(src, bytes) else open(src, "rb")) as f:
+            start, extra = wide_start(f, sep, opts.has_header)
+            src = start + f.read()
+    dates = date_columns(_head_bytes(src if isinstance(src, bytes) else raw, 300), dict(kw, encoding="utf8-lossy")
+                         if enc.startswith("utf") else kw, opts.day_first) if opts.parse_dates and not opts.all_text else {}
+    info["dates"] = {}
+
+    def finish(df):
+        ex = date_exprs(df.lazy(), {c: v for c, v in dates.items() if df.schema.get(c) == pl.String}, opts.day_first,
+                        info["dates"])
+        df = df.with_columns(ex) if ex else df
+        sure_dates(df.lazy(), dates, info["dates"])
+        return without_extra(df)
+
+    def without_extra(df):
+        if extra:
+            some = df.select([_holds_something(c).fill_null(False).alias(c) for c in extra]).row(0)
+            last = max((i for i, x in enumerate(some) if x), default=-1)
+            df = df.drop(extra[last + 1:])
+            if last >= 0 and opts.has_header:
+                info["note"] = (info["note"] + "\n\n" if info["note"] else "") + LONG_ROWS_NOTE.format(
+                    extra[0] if not last else f"{extra[0]} – {extra[last]}")
+        return df
     if not opts.all_text and not n_rows:
-        _sch = fast_schema(path, kw, opts.parse_dates)
+        _sch = fast_schema(src, kw, opts.parse_dates)
         if _sch:
+            _sch.update({c: pl.String for c, v in dates.items() if c in _sch and not (v and v[3])})
             kw["schema"] = _sch
             kw["try_parse_dates"] = False
             kw.pop("infer_schema_length", None)
@@ -288,26 +704,70 @@ def read_table(path: str, opts: LoadOptions | None = None, n_rows: int | None = 
         if head is not None:
             src = head
             kw["encoding"] = "utf8-lossy"
+    if not opts.all_text and "schema" not in kw:
+        start = src[:PREVIEW_BYTES] if isinstance(src, bytes) else raw
+        codes = [*code_columns(start, kw), *(c for c, v in dates.items() if not (v and v[3]))]
+        if codes:
+            kw["schema_overrides"] = {c: pl.String for c in codes}
+    schema = kw.get("schema") or {}
+    kw["truncate_ragged_lines"] = bool(n_rows or _wide)              # (an error tells that there are such rows)
     try:
-        df = pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **kw)
+        if any(t.is_integer() for t in schema.values()):
+            rest = {k: v for k, v in kw.items() if k != "schema"}
+            if isinstance(src, str) and kw["encoding"].startswith("utf8"):
+                df = read_exact(lambda sch: pl.scan_csv(src, schema=sch, **rest), schema, stream)
+            else:
+                df = read_exact(lambda sch: pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, schema=sch,
+                                                        **rest).lazy(), schema, stream)
+        else:
+            df = pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **kw)
     except Exception as first_error:  # type guess failed further down the file -> safe text mode
-        if "schema" in kw and sample_rows(path, sep)[1] <= 60:
+        if is_long_row_error(first_error, opts.has_header) and not _wide:
+            return read_table(path, opts, n_rows, True)
+        real = late_encoding(path) if guessed else None
+        if real:
+            df, info = read_table(path, dataclasses.replace(opts, encoding=real), n_rows)
+            if real == "utf8-lossy" and not info["note"]:
+                info["note"] = BAD_CHARS_NOTE
+            return df, info
+        if "schema" in kw and sample_rows(src, sep)[1] <= 60:
             try:  # narrow file: the old full inference is cheap, keeps real types
                 k2 = dict(kw); k2.pop("schema"); k2.update(infer_schema_length=50000, try_parse_dates=opts.parse_dates)
-                return pl.read_csv(path, **k2), info
+                k2["truncate_ragged_lines"] = True
+
+                def scan(s, **more):
+                    return pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **k2, **more,
+                                       schema_overrides={c: t for c, t in s.items() if t == pl.String}).lazy()
+                sch = dict(scan({}, n_rows=50000).collect_schema())
+                sch.update({c: pl.String for c, t in schema.items() if t == pl.String and (sch.get(c, t).is_numeric()
+                                                                                           or c in dates)})
+                return finish(read_exact(scan, sch, stream)), info
             except Exception:  # noqa: BLE001
                 pass
         kw.update(infer_schema=False, try_parse_dates=False)
         kw.pop("infer_schema_length", None)
         kw.pop("decimal_comma", None)
         kw.pop("schema", None)
+        kw.pop("schema_overrides", None)
+        kw["truncate_ragged_lines"] = True
         df = pl.read_csv(io.BytesIO(src) if isinstance(src, bytes) else src, **kw)
         info["note"] = f"Some columns had mixed types, so everything was loaded as text " \
                        f"(change types with Data ▸ Change type).  Detail: {str(first_error)[:200]}"
-    return df, info
+        return without_extra(df), info
+    return finish(df), info
 
 
 # --------------------------------------------------------------------------- value coercion for edits
+def _commas_are_thousands(strs) -> bool:
+    """1,234 is 1234 on a computer whose decimal sign is the point (see formula.DECIMAL_COMMA) – unless another value
+    of the column shows that the comma is the decimal sign there (5,5)."""
+    import formula
+    if formula.DECIMAL_COMMA:
+        return False
+    with_comma = [re.sub(r"[\s\u00a0€$£%]", "", s) for s in strs if s and "," in s]
+    return bool(with_comma) and all(formula.THOUSANDS.match(s) for s in with_comma)
+
+
 def _coerce(vals, dtype):
     """Turn user-typed values into a Series of `dtype` (or a wider type)."""
     strs = []
@@ -315,13 +775,14 @@ def _coerce(vals, dtype):
         if v is None or (isinstance(v, str) and v == ""):
             strs.append(None)
         else:
-            strs.append(v if isinstance(v, str) else fmt_value(v))
+            strs.append(v if isinstance(v, str) else exact_text(v))
     ser = pl.Series("v", strs, dtype=pl.String)
     if is_text(dtype):
         return ser.cast(dtype) if dtype != pl.String else ser, dtype
     if dtype.is_numeric():
-        cleaned = pl.Series("v", [s.strip().replace(",", ".") if s and "," in s and "." not in s
-                                  else (s.strip() if s else s) for s in strs], dtype=pl.String)
+        thousands = _commas_are_thousands(strs)
+        cleaned = pl.Series("v", [s.strip().replace(",", "" if thousands else ".") if s and "," in s and
+                                  (thousands or "." not in s) else (s.strip() if s else s) for s in strs], dtype=pl.String)
         for target in (dtype, pl.Float64):
             try:
                 return cleaned.cast(target, strict=True), target
@@ -329,9 +790,10 @@ def _coerce(vals, dtype):
                 pass
         # 1.234,56  1,234.56  12%  5,50 €  as people write them
         from formula import text_to_number
-        loc = ser.to_frame("v").select(text_to_number(pl.col("v")).alias("v")).to_series()
+        loc = ser.to_frame("v").select(text_to_number(pl.col("v"), not thousands).alias("v")).to_series()
         if loc.null_count() == ser.null_count():
-            for target in (dtype, pl.Float64):
+            whole = not dtype.is_integer() or bool((loc.drop_nulls() % 1 == 0).all())       # 12% is no whole number
+            for target in (dtype, pl.Float64) if whole else (pl.Float64,):
                 try:
                     return loc.cast(target, strict=True), target
                 except Exception:
@@ -349,6 +811,18 @@ def _coerce(vals, dtype):
             else:
                 return ser, pl.String
         return pl.Series("v", out, dtype=pl.Boolean), dtype
+    if dtype == pl.Date or isinstance(dtype, pl.Datetime):               # 31/01/2024, 31/1/24 …
+        from formula import text_to_datetime
+        when = ser.to_frame("v").select(text_to_datetime(pl.col("v"))).to_series()
+        if when.null_count() == ser.null_count() and (dtype != pl.Date or (when.dt.time().drop_nulls() == _dt.time(0)).all()):
+            try:
+                return when.cast(pl.Datetime(dtype.time_unit) if isinstance(dtype, pl.Datetime) else dtype), dtype
+            except Exception:
+                pass
+    if dtype == pl.Time:
+        when = ser.to_frame("v").select(text_to_time(pl.col("v"))).to_series()
+        if when.null_count() == ser.null_count():
+            return when, dtype
     try:
         return ser.cast(dtype, strict=True), dtype
     except Exception:
@@ -383,48 +857,115 @@ def coerce_into(col: pl.Series, vals):
 
 
 # --------------------------------------------------------------------------- document
-def cast_expr(col, kind, dtype):
-    """Expression converting column `col` (currently `dtype`) to a TYPE_CHOICES kind."""
+def cast_expr(col, kind, dtype, us=None):
+    """Expression converting column `col` (currently `dtype`) to a TYPE_CHOICES kind. us: the dates of a text column
+    have the month first (see month_order; None: looked up in the same calculation)."""
     e = pl.col(col)
     s = e.cast(pl.String).str.strip_chars()
     txt = is_text(dtype)
     if kind == "Text":
         return e.cast(pl.String)
     if kind == "Integer":
-        return (s.str.replace(",", ".", literal=True) if txt else e).cast(pl.Float64, strict=False).round(0).cast(pl.Int64, strict=False)
+        whole = (s if txt else e).cast(pl.Int64, strict=False)        # long ids: a float only holds 15-16 digits
+        if dtype.is_integer():
+            return whole
+        from formula import _textnum
+        rounded = (_textnum(s) if txt else e.cast(pl.Float64, strict=False)).round(0).cast(pl.Int64, strict=False)
+        return pl.coalesce([whole, rounded]) if txt else rounded
     if kind == "Decimal":
-        return (s if txt else e).cast(pl.Float64, strict=False)
+        from formula import _textnum
+        return _textnum(s) if txt else e.cast(pl.Float64, strict=False)       # also 1,234.56  12%  5 €  (3.50)
     if kind.startswith("Decimal (comma"):
         return s.str.replace_all(".", "", literal=True).str.replace(",", ".", literal=True).cast(pl.Float64, strict=False)
-    if kind == "Date":
-        if not txt:
-            return e.cast(pl.Date, strict=False)
-        return pl.coalesce([s.str.to_date(f, strict=False) for f in
-                            ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%d.%m.%Y", "%m/%d/%Y"]]
-                           + [s.str.slice(0, 10).str.to_date("%Y-%m-%d", strict=False)])
-    if kind == "Datetime":
-        if not txt:
-            return e.cast(pl.Datetime, strict=False)
-        return pl.coalesce([s.str.to_datetime(f, strict=False) for f in
-                            ["%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S",
-                             "%d/%m/%Y %H:%M", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d %H:%M:%S%.f"]]
-                           + [s.str.to_date(f, strict=False).cast(pl.Datetime) for f in ["%Y-%m-%d", "%d/%m/%Y"]])
+    if kind in ("Date", "Datetime"):
+        import formula
+        to = pl.Date if kind == "Date" else pl.Datetime("us")
+        if dtype == pl.Time:
+            raise FormulaError(f"{col} holds times of day, without a date.")
+        if txt:
+            return formula.text_to_datetime(s, formula.month_first(s) if us is None else us).cast(to)
+        return (formula.number_to_datetime(e) if dtype.is_numeric() else e).cast(to, strict=False)
     if kind == "Boolean":
         low = s.str.to_lowercase()
         return pl.when(low.is_in(list(TRUE_WORDS))).then(True).when(low.is_in(list(FALSE_WORDS))).then(False).otherwise(None)
     raise FormulaError(f"Unknown type {kind}")
 
 
-def replace_expr(col, text, repl, case, whole):
-    cond = Document._match_expr(col, text, case, whole).fill_null(False)
-    s = pl.col(col).cast(pl.String)
-    if whole:
-        return cond, pl.when(cond).then(pl.lit(repl)).otherwise(s)
-    return cond, s.str.replace_all(("" if case else "(?i)") + re.escape(text), repl.replace("$", "$$"))
+def month_order(run, col, kind, dtype):
+    """cast_expr's `us` for this column. run(expression) -> its value for all of the rows."""
+    if kind not in ("Date", "Datetime") or not is_text(dtype):
+        return None
+    from formula import month_first
+    return bool(run(month_first(pl.col(col))))
+
+
+def typed_texts(run, sample) -> list:
+    """The conversions for text columns that hold only numbers or only dates (codes like 01234 stay text). sample: the
+    first rows; run(expressions) -> their values for all of the rows as a table of one row."""
+    tries = []
+    for c, t in sample.schema.items():
+        vals = [v for v in sample.get_column(c).to_list() if v not in (None, "")] if t == pl.String else []
+        if vals:
+            kind = infer_typed(vals)
+            tries += [(c, k) for k in (("Integer", "Decimal") if kind == pl.Int64 else ("Decimal",) if kind else ("Date",))]
+    if not tries:
+        return []
+    exprs, fits = [], []
+    for i, (c, kind) in enumerate(tries):
+        s = pl.col(c).str.strip_chars()
+        e = s.cast(pl.Int64, strict=False) if kind == "Integer" else cast_expr(c, kind, pl.String, month_order(
+            lambda x: run([x]).item(), c, kind, pl.String))
+        ok = (e.is_not_null() | s.is_null() | (s == "")).all()
+        if kind != "Date":
+            ok = ok & ~s.str.contains(r"^-?0\d").any()
+        exprs.append(e.alias(c))
+        fits.append(ok.alias(str(i)))
+    got = run(fits).row(0)
+    return list({c: e for (c, _k), e, ok in reversed(list(zip(tries, exprs, got))) if ok}.values())     # (Integer first)
+
+
+def replace_expr(col, text, repl, case, whole, dtype=pl.String, only=None):
+    """(which cells change, the new column as text). only: a condition for the rows that may change."""
+    cond = Document._match_expr(col, text, case, whole, dtype).fill_null(False)
+    if only is not None:
+        cond = cond & only
+    s = as_text_expr(pl.col(col).cast(pl.String) if is_text(dtype) else pl.col(col), dtype if not is_text(dtype) else pl.String)
+    new = pl.lit(repl) if whole else s.str.replace_all(("" if case else "(?i)") + re.escape(text), repl.replace("$", "$$"))
+    return cond, pl.when(cond).then(new).otherwise(s)
+
+
+def text_to_time(e):
+    """08:30  8:30:15  8:30 PM -> a time of day."""
+    s = e.str.strip_chars()
+    return pl.coalesce([s.str.to_time(f, strict=False) for f in ("%H:%M:%S%.f", "%H:%M", "%I:%M %p", "%I:%M:%S %p")])
+
+
+def from_text_expr(e, dtype):
+    """Text back to the column's own type; what does not fit becomes empty."""
+    if dtype == pl.Date or isinstance(dtype, pl.Datetime):
+        from formula import text_to_datetime
+        return text_to_datetime(e).cast(dtype)
+    if dtype == pl.Time:
+        return text_to_time(e)
+    if dtype == pl.Boolean:
+        low = e.str.to_lowercase()
+        return pl.when(low.is_in(["true", "1"])).then(True).when(low.is_in(["false", "0"])).then(False).otherwise(None)
+    return e.cast(dtype, strict=False)
+
+
+def search_text(v) -> str:
+    """One value the way find and replace see it (the same as as_text_expr)."""
+    return exact_text(v) if isinstance(v, float) else fmt_value(v)
 
 
 class Document:
     large = False   # True for the disk-backed DiskDocument (large-file mode)
+    # changes of the layout, for formulas on other sheets (see sheetlinks.py)
+    moves = moves_redo = moves_todo = _moves_new = ()
+    STATE_FORMULAS = (2, 3, 4, 5, 6)      # where _state() has formulas, their columns and rows, regions, filter
+
+    def state_rows(self, st):
+        return st[0].height
 
     def _collect(self, lf):
         return lf.collect()
@@ -432,12 +973,19 @@ class Document:
     def _prepare_read(self):
         self.commit()
 
+    def files_in_use(self) -> set:
+        """Files in the cache folder this sheet still reads (for "Clear cache")."""
+        return set(getattr(self, "_keep_files", ()))
+
     def close(self):
         """Release resources (temporary files in large-file mode)."""
 
     def __init__(self, df: pl.DataFrame, path=None, title=None, separator=",", note=""):
         if RID in df.columns:
             df = df.drop(RID)
+        plain, about = plain_exprs(df.schema)
+        if plain:
+            df, note = df.with_columns(plain), note or about
         self.base: pl.DataFrame = df.with_row_index(RID)
         self.path = path
         self.title = title or (os.path.basename(path) if path else "Untitled")
@@ -554,8 +1102,8 @@ class Document:
             return self.overlay[(rid, col)]
         return self.base.get_column(col)[rid]
 
-    def get_block(self, offset, n):
-        """Rows [offset, offset+n) of the current view as formatted strings."""
+    def get_block(self, offset, n, text=fmt_value):
+        """Rows [offset, offset+n) of the current view as strings (text=exact_text: with all digits)."""
         n = max(0, min(n, self.n_rows - offset))
         if n == 0:
             return [], [], set()
@@ -563,7 +1111,7 @@ class Document:
             blk = self.base.slice(offset, n)
         else:
             blk = self.base.select(pl.all().gather(self.view_idx.slice(offset, n)))
-        return self._format_block(blk)
+        return self._format_block(blk, text)
 
     def nonempty_mask(self, ci):
         """Which rows of the current view have something in column number ci (for Ctrl+Arrow, like Excel)."""
@@ -583,17 +1131,17 @@ class Document:
                     m = m.scatter(pos, [v not in (None, "")] * len(pos))
         return m
 
-    def _format_block(self, blk):
+    def _format_block(self, blk, text=fmt_value):
         rids = blk.get_column(RID).to_list()
         cols = self.columns
         out, edited = [], set()
         ov = self.overlay
         for r, (rid, row) in enumerate(zip(rids, blk.select(cols).iter_rows())):
-            vals = [fmt_value(v) for v in row]
+            vals = [text(v) for v in row]
             if ov:
                 for ci, c in enumerate(cols):
                     if (rid, c) in ov:
-                        vals[ci] = fmt_value(ov[(rid, c)])
+                        vals[ci] = text(ov[(rid, c)])
                         edited.add((r, ci))
             out.append(vals)
         return out, rids, edited
@@ -605,6 +1153,7 @@ class Document:
                 self.filter_text, list(self.sort_spec), self.view_idx, cellstyle.snapshot(self))
 
     def _restore(self, st):
+        self._moves_new = ()
         (self.base, self.overlay, self.formulas, self.formula_deps, self.formula_anchor, self.regions,
          self.filter_text, self.sort_spec, self.view_idx, styles) = st
         cellstyle.restore(self, styles)
@@ -626,6 +1175,7 @@ class Document:
         self.version = getattr(self, "version", 0) + 1
         self.data_stamp = lookupindex.new_stamp()
         self.recipe_redo = []
+        sheetlinks.step_done(self)
 
     def _mutate(self, fn):
         """Run a structural change with undo support; roll back on error."""
@@ -639,6 +1189,27 @@ class Document:
         self._remember(st)
         return result
 
+    def one_step(self, fn):
+        """Run fn, which makes several changes, as ONE undo step (all of them or, on an error, none)."""
+        v = self.version
+        try:
+            out = fn()
+        except Exception:
+            while self.version > v and self.undo():
+                pass
+            self.redo_stack.clear()
+            self.moves_redo = ()
+            raise
+        extra = min(self.version - v, len(self.undo_stack)) - 1
+        if extra > 0:                          # keep only the state from before the first change
+            del self.undo_stack[-extra:]
+            self.version = v + 1
+            for r in self.recipe:
+                r["v"] = min(r["v"], self.version)
+            for m in self.moves:
+                m.v = min(m.v, self.version)
+        return out
+
     def undo(self):
         if not self.undo_stack:
             return False
@@ -650,6 +1221,7 @@ class Document:
         gone = [r for r in self.recipe if r["v"] > self.version]
         self.recipe = [r for r in self.recipe if r["v"] <= self.version]
         self.recipe_redo = gone + self.recipe_redo
+        sheetlinks.undone(self)
         return True
 
     def redo(self):
@@ -663,6 +1235,7 @@ class Document:
         back = [r for r in self.recipe_redo if r["v"] == self.version]
         self.recipe_redo = [r for r in self.recipe_redo if r["v"] != self.version]
         self.recipe += back
+        sheetlinks.redone(self)
         return True
 
     # ---- formulas
@@ -670,10 +1243,11 @@ class Document:
         return compile_formula(text, self.columns, self.schema, RID,
                                cell_lookup=self._cell_lookup, frame=self.base, anchor_row=anchor)
 
-    def _compile_info(self, text, anchor=None, few_rows=False):
+    def _compile_info(self, text, anchor=None, few_rows=False, rids=None, info_only=False):
+        """rids: the rows it is calculated for (None = all of them); info_only: just what it reads is wanted."""
         from formula import compile_formula_ex
         return compile_formula_ex(text, self.columns, self.schema, RID, cell_lookup=self._cell_lookup,
-                                  frame=self.base, anchor_row=anchor, few_rows=few_rows)
+                                  frame=self.base, anchor_row=anchor, few_rows=few_rows, rids=rids, info_only=info_only)
 
     def _cell_lookup(self, col, row):
         rid = row - 1
@@ -682,7 +1256,7 @@ class Document:
         return self.cell_value(rid, col)
 
     def eval_cell_formula(self, text, rid):
-        expr, _ = self.compile(text, anchor=rid)
+        expr, _ = self._compile_info(text, rid, rids=[rid])
         res = self.base.select(expr.alias("v")).get_column("v")
         return res[0] if res.len() == 1 else res[rid]
 
@@ -872,20 +1446,20 @@ class Document:
     def _eval_region(self, col, text, anchor, rids):
         few = rids.len() <= 5000
         can_filter = few and self.base.height > 50000 and rids.is_sorted() and rids.n_unique() == rids.len()
-        expr, comp = self._compile_info(text, anchor, few_rows=few and (can_filter or self.base.height <= 50000))
+        expr, comp = self._compile_info(text, anchor, few and (can_filter or self.base.height <= 50000), rids)
         if col in comp.deps and comp.needs_order and rids.len() > 1:
             raise FormulaError(f"A filled formula in column {col} refers to other rows of the same column "
                                f"(like =D1+1 in D2). Use Fill Series or ROW() for numbering instead.")
         if can_filter:
             # a few cells of a big table: let the optimizer compute only those rows where that is safe
             # (row-wise formulas such as lookups); formulas that need the whole column still see all of it
-            one = self.base.lazy().with_columns(expr.alias("__v")).filter(pl.col(RID).is_in(rids.cast(pl.UInt32).implode())) \
-                .select("__v").collect().get_column("__v")
+            one = self.base.lazy().with_columns(expr.alias("\x00v")).filter(pl.col(RID).is_in(rids.cast(pl.UInt32).implode())) \
+                .select("\x00v").collect().get_column("\x00v")
             if one.len() == rids.len():
                 return one, comp
             if comp.few_rows:                           # the whole column after all: the hash lookup is faster
-                expr, comp = self._compile_info(text, anchor)
-        full = self.base.select(expr.alias("__v")).get_column("__v")
+                expr, comp = self._compile_info(text, anchor, rids=rids)
+        full = self.base.select(expr.alias("\x00v")).get_column("\x00v")
         vals = full if full.len() == 1 else full.gather(rids)
         return vals, comp
 
@@ -901,7 +1475,7 @@ class Document:
             raw = getattr(comp, "raw_list", None)
             if raw is None:
                 return
-            need = anchor + int(self.base.select(raw.len().alias("__n")).item())
+            need = anchor + int(self.base.select(raw.len().alias("\x00n")).item())
         except Exception:  # noqa: BLE001      # the real error is reported when the formula is evaluated
             return
         short = need - self.total_rows
@@ -993,12 +1567,14 @@ class Document:
         new = self.columns
         if old_cols == new:
             return
-        self.formulas = {c: remap_columns(t, old_cols, new) for c, t in self.formulas.items()}
+        own = self._own_names()
+        sheetlinks.record(self, cols=(list(old_cols), list(new)))
+        self.formulas = {c: remap_columns(t, old_cols, new, own) for c, t in self.formulas.items()}
         for r in self.regions:
-            r["text"] = remap_columns(r["text"], old_cols, new)
+            r["text"] = remap_columns(r["text"], old_cols, new, own)
             r["key"] = shared_key(r["text"], r["anchor"], new.index(r["col"])) if r["col"] in new else None
         if self.filter_text:
-            self.filter_text = remap_columns(self.filter_text, old_cols, new)
+            self.filter_text = remap_columns(self.filter_text, old_cols, new, own)
 
     def _apply_overlay(self, ov):
         groups = defaultdict(lambda: ([], []))
@@ -1038,6 +1614,8 @@ class Document:
                     self._scatter_values(r["col"], r["rids"], vals)
                 except Exception as e:
                     self.formula_errors[f"{r['col']} ({r['text']})"] = str(e).split("\n")[0][:300]
+                    if REF_ERROR in r["text"]:        # the cell it used was deleted: do not keep showing the old number
+                        self._scatter_values(r["col"], r["rids"], pl.Series([None], dtype=self.schema[r["col"]]))
             if self.formulas:
                 self._recalc_columns()
 
@@ -1129,35 +1707,91 @@ class Document:
         return self._mutate(fn)
 
     # ---- rows
-    def _renumber(self, kept: pl.DataFrame):
-        """kept: frame still holding old RIDs (ascending). Remaps filled formulas to the new row numbers."""
-        old = kept.get_column(RID).cast(pl.UInt32)
-        n_old = old.len()
+    def _own_names(self, title=None):
+        """The names formulas can use for this sheet itself (see find_sheet_doc in app.py)."""
+        t = title if title is not None else getattr(self, "title", None) or ""
+        tail = re.split(r"\s[–-]\s", t)[-1].strip()
+        table = (getattr(self, "table", None) or {}).get("name")
+        return {n for n in (t, os.path.splitext(t)[0], tail, os.path.splitext(tail)[0], table) if n}
 
-        def new_index(rid):
-            return int(old.search_sorted(rid))
+    def _move_rows(self, rm: RowMap, n_old: int):
+        """Rows were inserted or deleted (rm says where every row went; the sheet had n_old rows): formulas, cell
+        formatting, the table and hidden rows go with their rows, like in Excel. Only the bookkeeping: the caller
+        changes the data. Returns [(column, old row ids)] of cells to empty (lists whose formula cell is gone)."""
+        own, clear = self._own_names(), []
+        sheetlinks.record(self, rows=rm)
+
+        def moved(text, anchor, cell, single):
+            """The formula written for row `anchor` -> what the cell at old row `cell` holds after the change."""
+            return remap_rows(shift_formula(text, rows=cell - anchor), rm, rm.new(cell) - cell, single, own)
 
         regions = []
         for r in self.regions:
-            ids = r["rids"]
-            idx = old.search_sorted(ids)
-            ok = idx.cast(pl.Int64) < n_old
-            hit = ids.filter(ok).cast(pl.Int64) == old.gather(idx.filter(ok)).cast(pl.Int64)
-            kept_old = ids.filter(ok).filter(hit)
-            if kept_old.len():
-                first_old = int(kept_old[0])
-                regions.append({"col": r["col"], "text": shift_formula(r["text"], rows=first_old - r["anchor"]),
-                                "anchor": new_index(first_old), "rids": idx.filter(ok).filter(hit).cast(pl.UInt32),
-                                "key": None})
+            a, ids = r["anchor"], r["rids"]
+            left, new = rm.new_ids(ids)
+            if is_spill_formula(r["text"]):
+                if rm.new(a) is None:                       # the cell with the list formula is gone, and its list too
+                    if left.len():
+                        clear.append((r["col"], left))
+                    continue
+                if rm.count and rm.at > a:                  # new rows inside the list belong to it
+                    new = pl.concat([new, pl.int_range(rm.at, rm.at + rm.count, eager=True, dtype=pl.UInt32)]).sort()
+                regions.append(dict(r, text=remap_rows(r["text"], rm, 0, True, own), anchor=rm.new(a), rids=new))
+                continue
+            if not left.len():
+                continue
+            i = min(int(left.search_sorted(a)), left.len() - 1)          # the cell itself, else the next one left
+            cell = int(left[i])
+            regions.append(dict(r, text=moved(r["text"], a, cell, left.len() == 1), anchor=rm.new(cell), rids=new))
         for r in regions:
-            r["key"] = shared_key(r["text"], r["anchor"], self.columns.index(r["col"]))
+            r["key"] = shared_key(r["text"], r["anchor"], self._col_index(r["col"])) if r["col"] in self.columns else None
         self.regions = regions
-        for col, a in list(self.formula_anchor.items()):
-            if a is not None:
-                i = new_index(a)
-                if i < n_old:
-                    self.formulas[col] = shift_formula(self.formulas[col], rows=int(old[i]) - a)
-                    self.formula_anchor[col] = i
+        formulas, anchors = {}, dict(self.formula_anchor)
+        for col, text in self.formulas.items():
+            a = anchors.get(col)
+            if a is None or is_spill_formula(text):          # (without a row of its own every reference is one fixed cell)
+                formulas[col] = remap_rows(text, rm, 0, True, own)
+                continue
+            cell = rm.first_from(a)
+            if cell >= n_old:
+                cell = rm.last_upto(a)
+            if cell < 0:                                     # no rows left
+                formulas[col] = text
+                continue
+            formulas[col], anchors[col] = moved(text, a, cell, False), rm.new(cell)
+        self.formulas, self.formula_anchor = formulas, anchors
+        # new objects, never changed in place: undo states keep the old ones
+        cs = getattr(self, "cell_styles", None)
+        if cs:
+            self.cell_styles = {n: d for n, d in ((rm.new(rid), d) for rid, d in cs.items()) if n is not None}
+            cellstyle.bump(self)
+        table = getattr(self, "table", None)
+        if table and table.get("range"):
+            self.table = self._moved_table(table, rm)
+        if "ROW()" in (self.filter_text or ""):              # rows hidden by hand are a filter on their numbers
+            import autofilter
+            autofilter.move_hidden(self, rm)
+        return clear
+
+    @staticmethod
+    def _moved_table(table, rm):
+        reg = table["range"]
+        ids = reg["rids"] if reg.get("rids") is not None else range(reg["rid0"], reg["rid1"] + 1)
+        new = [n for n in map(rm.new, ids) if n is not None]
+        if not new:
+            return None
+        if rm.count and reg["rid0"] < rm.at <= reg["rid1"]:              # rows inserted inside the table
+            new = sorted(new + list(range(rm.at, rm.at + rm.count))) if new == sorted(new) else new
+        hdr = rm.new(reg["hdr"])
+        return dict(table, range=dict(reg, hdr=new[0] if hdr is None else hdr, rid0=min(new), rid1=max(new), rids=new))
+
+    def _renumber(self, kept: pl.DataFrame):
+        """kept: frame still holding old RIDs (ascending). The rows that are missing in it are deleted."""
+        old = self.base.get_column(RID).cast(pl.UInt32)
+        dropped = old.filter(~old.is_in(kept.get_column(RID).cast(pl.UInt32).implode()))
+        for col, ids in self._move_rows(RowMap(dropped), old.len()):
+            kept = kept.with_columns(pl.when(pl.col(RID).cast(pl.UInt32).is_in(ids.implode())).then(None)
+                                     .otherwise(pl.col(col)).alias(col))
         self.base = kept.drop(RID).with_row_index(RID)
 
     def delete_rows(self, positions):
@@ -1166,6 +1800,7 @@ class Document:
             drop = pl.DataFrame({RID: pl.Series(rids, dtype=self.base[RID].dtype)})
             kept = self.base.join(drop, on=RID, how="anti").sort(RID)
             self._renumber(kept)
+            self.recalc()                      # totals (SUM, COUNTIF ...) no longer include the deleted rows
             self._rebuild_view()
             return len(rids)
         return self._mutate(fn)
@@ -1176,12 +1811,8 @@ class Document:
             at = max(0, min(at, self.base.height))
             empty = pl.DataFrame({c: pl.Series(c, [None] * count, dtype=t) for c, t in self.schema.items()})
             b = self.base.drop(RID)
+            self._move_rows(RowMap(at=at, count=count), b.height)
             self.base = pl.concat([b.slice(0, at), empty, b.slice(at)], how="vertical").with_row_index(RID)
-            for r in self.regions:
-                ids = r["rids"]
-                r["rids"] = ids.to_frame("i").select(
-                    pl.when(pl.col("i") >= at).then(pl.col("i") + count).otherwise(pl.col("i"))).to_series().cast(pl.UInt32)
-                # the anchor stays: references keep their offsets, like Excel when rows are inserted
             self.recalc()
             self._rebuild_view()
             return at
@@ -1193,6 +1824,7 @@ class Document:
             before = self.base.height
             kept = self.base.unique(subset=subset or self.columns, keep="first", maintain_order=True)
             self._renumber(kept)
+            self.recalc()
             self._rebuild_view()
             return before - self.base.height
         return self._mutate(fn)
@@ -1230,7 +1862,7 @@ class Document:
         for r in self.regions:
             if r["col"] not in cols and r["col"] not in users:
                 try:
-                    if set(cols) & self._compile_info(r["text"], r["anchor"])[1].deps:
+                    if set(cols) & self._compile_info(r["text"], r["anchor"], info_only=True)[1].deps:
                         users.append(r["col"])
                 except FormulaError:
                     pass
@@ -1265,8 +1897,9 @@ class Document:
             import validation
             validation.rename_column(self, old, nm)
             self.base = self.base.rename({old: nm})
-            pat = re.compile(r"\[\s*" + re.escape(old) + r"\s*\]", re.I)
-            fix = lambda t: pat.sub(f"[{nm}]", t) if t else t  # noqa: E731
+            own = self._own_names()
+            sheetlinks.record(self, name=(old, nm))
+            fix = lambda t: rename_column_refs(t, old, nm, own, self.columns)  # noqa: E731
             self.formulas = {(nm if c == old else c): fix(t) for c, t in self.formulas.items()}
             self.formula_deps = {(nm if c == old else c): {nm if d == old else d for d in ds}
                                  for c, ds in self.formula_deps.items()}
@@ -1313,7 +1946,8 @@ class Document:
             raise FormulaError("Convert the formula column to values first.")
 
         def fn():
-            new = cast_expr(col, kind, self.schema[col])
+            dtype = self.schema[col]
+            new = cast_expr(col, kind, dtype, month_order(lambda e: self.base.select(e).item(), col, kind, dtype))
             self._keep_errors(self.base.lazy(), col, new, kind)
             before_nulls = self.base.get_column(col).null_count()
             self.base = self.base.with_columns(new.alias(col))
@@ -1336,15 +1970,18 @@ class Document:
         if not n:
             return
         rows = bad.head(self.MAX_ERROR_ROWS).collect().drop(RID, strict=False)
-        rows = rows.select([pl.lit(f"Cannot convert to {kind}").alias("Error")] + rows.columns)
+        title = "Error"
+        while title in rows.columns:
+            title += " "
+        rows = rows.select([pl.lit(f"Cannot convert to {kind}").alias(title)] + rows.columns)
         errs = self.__dict__.setdefault("error_rows", [])
         errs.append({"step": f"Change type of {col} to {kind}", "col": col, "count": n, "rows": rows})
         del errs[:-20]
 
     # ---- find / replace
     @staticmethod
-    def _match_expr(col, text, case, whole):
-        s = pl.col(col).cast(pl.String)
+    def _match_expr(col, text, case, whole, dtype=pl.String):
+        s = pl.col(col).cast(pl.String) if is_text(dtype) else as_text_expr(pl.col(col), dtype)
         if whole:
             return (s == text) if case else (s.str.to_lowercase() == text.lower())
         return s.str.contains(("" if case else "(?i)") + re.escape(text))
@@ -1355,7 +1992,8 @@ class Document:
             return None
         self.commit()
         cols = [c for c in (cols or self.columns) if c in self.columns]
-        mask = pl.any_horizontal([self._match_expr(c, text, case, whole) for c in cols]).fill_null(False)
+        sch = self.schema
+        mask = pl.any_horizontal([self._match_expr(c, text, case, whole, sch[c]) for c in cols]).fill_null(False)
         rids = self.base.lazy().filter(mask).select(RID).collect().to_series()
         if rids.len() == 0:
             return None
@@ -1368,7 +2006,7 @@ class Document:
             return None
 
         def match_py(v):
-            sv = fmt_value(v)
+            sv = search_text(v)
             if whole:
                 return sv == text if case else sv.lower() == text.lower()
             return text in sv if case else text.lower() in sv.lower()
@@ -1389,24 +2027,41 @@ class Document:
 
     def count_matches(self, text, cols=None, case=False, whole=False):
         cols = [c for c in (cols or self.columns) if c in self.columns]
-        mask = pl.any_horizontal([self._match_expr(c, text, case, whole) for c in cols]).fill_null(False)
+        sch = self.schema
+        mask = pl.any_horizontal([self._match_expr(c, text, case, whole, sch[c]) for c in cols]).fill_null(False)
         return int(self._collect(self._filtered_lazy().select(mask.sum())).item())
 
+    def _replacements(self, text, repl, cols, case, whole, visible_only, evaluate):
+        """(number of cells that change, expressions for their columns). evaluate(exprs) -> one row of numbers."""
+        targets = [c for c in (cols or self.columns) if c in self.columns and c not in self.formulas]
+        only = None
+        if visible_only and self.filter_text:              # like Excel: rows a filter hides are not changed
+            only = self.compile(self.filter_text)[0].fill_null(False)
+        sch, tests, news = self.schema, [], {}
+        for i, c in enumerate(targets):
+            cond, new = replace_expr(c, text, repl, case, whole, sch[c], only)
+            typed = None
+            if not is_text(sch[c]) and repl.strip():       # keep the column's type ...
+                typed = from_text_expr(new, sch[c])
+                tests.append((cond & typed.is_null()).sum().alias(f"bad{i}"))
+            tests.append(cond.sum().alias(f"n{i}"))
+            news[i] = (c, cond, new, typed)
+        if not targets:
+            return 0, []
+        got = evaluate(tests)
+        out = []
+        for i, (c, cond, new, typed) in news.items():
+            if got[f"n{i}"]:
+                # ... unless the new text does not fit in it: then the column becomes text, nothing gets lost
+                keep = typed is not None and not got[f"bad{i}"]
+                out.append((pl.when(cond).then(typed).otherwise(pl.col(c)) if keep else new).alias(c))
+        return int(sum(got[f"n{i}"] or 0 for i in news)), out
+
     @recorded
-    def replace_all(self, text, repl, cols=None, case=False, whole=False):
+    def replace_all(self, text, repl, cols=None, case=False, whole=False, visible_only=False):
         def fn():
-            total = 0
-            targets = [c for c in (cols or self.columns) if c in self.columns and c not in self.formulas]
-            updates = []
-            for c in targets:
-                cond, new = replace_expr(c, text, repl, case, whole)
-                n = int(self.base.select(cond.sum()).item())
-                if not n:
-                    continue
-                total += n
-                if not is_text(self.schema[c]):   # keep the old type when possible
-                    new = new.cast(self.schema[c], strict=False) if not repl.strip() == "" else new
-                updates.append(new.alias(c))
+            total, updates = self._replacements(text, repl, cols, case, whole, visible_only,
+                                                lambda ex: self.base.select(ex).row(0, named=True))
             if updates:
                 self.base = self.base.with_columns(updates)
                 self.recalc()
@@ -1426,6 +2081,7 @@ class Document:
     def _keep_rows(self, keep):
         kept = self.base.filter(keep).sort(RID)
         self._renumber(kept)
+        self.recalc()
         self._rebuild_view()
 
     def _editable(self, cols):
@@ -1468,7 +2124,7 @@ class Document:
         def fn():
             self._need(col)
             from autofilter import _base_lazy, _collect
-            s = pl.col(col).cast(pl.String)
+            s = as_text_expr(pl.col(col), self.schema[col])
             n = parts or int(_collect(self, _base_lazy(self).select(
                 s.str.split(sep).list.len().max())).item() or 1)
             n = max(1, min(n, 50))
@@ -1500,7 +2156,8 @@ class Document:
         def fn():
             self._need(*cols)
             nm = self._check_name(name or "_".join(cols))
-            e = pl.concat_str([pl.col(c).cast(pl.String).fill_null("") for c in cols], separator=sep).alias(nm)
+            sch = self.schema
+            e = pl.concat_str([as_text_expr(pl.col(c), sch[c]).fill_null("") for c in cols], separator=sep).alias(nm)
             order = list(self.columns)
             order.insert(order.index(cols[-1]) + 1, nm)
             old = list(self.columns)
@@ -1532,7 +2189,8 @@ class Document:
                 v, dt = _coerce([value], self.schema[c])
                 blank = x.is_null() | (x.cast(pl.String) == "") if is_text(self.schema[c]) else x.is_null()
                 lit = pl.lit(v[0], dtype=dt)
-                out.append(pl.when(blank).then(lit).otherwise(x.cast(dt, strict=False)).alias(c))
+                kept = as_text_expr(x, self.schema[c]) if dt == pl.String else x.cast(dt, strict=False)
+                out.append(pl.when(blank).then(lit).otherwise(kept).alias(c))
             if out:
                 self._transform(out)
             return len(out)
@@ -1547,10 +2205,29 @@ class Document:
             new = [mapping[k] for k in old]
             e = pl.col(c).cast(pl.String).replace(old, new)
             if not is_text(self.schema[c]):
-                e = e.cast(self.schema[c], strict=False)
+                x = as_text_expr(pl.col(c), self.schema[c])
+                e = pl.when(x.is_in(old)).then(from_text_expr(x.replace(old, new), self.schema[c])).otherwise(pl.col(c))
             self._transform([e.alias(c)])
             return len(mapping)
         return self._mutate(fn)
+
+    def _names_from_row(self, head) -> list[str]:
+        """The new column names for first_row_as_headers(). head: the first two rows."""
+        if head.height < 2:
+            raise FormulaError("There is no data below the first row.")
+        if self.formulas or self.regions:
+            raise FormulaError("This sheet has formulas. Convert them to values first (Formulas ▸ Convert to values).")
+        names, used = [], {RID}
+        for col, v in zip(self.columns, head.select(self.columns).row(0)):
+            nm = str(v).strip() if v not in (None, "") else col
+            nm, k = (nm or col), 2
+            base = nm
+            while nm in used:
+                nm = f"{base} {k}"
+                k += 1
+            used.add(nm)
+            names.append(nm)
+        return names
 
     @recorded
     def first_row_as_headers(self):
@@ -1558,36 +2235,11 @@ class Document:
         text columns that hold numbers or dates are turned into numbers / dates."""
         def fn():
             self.commit()
-            if self.base.height < 2:
-                raise FormulaError("There is no data below the first row.")
-            if self.formulas or self.regions:
-                raise FormulaError("This sheet has formulas. Convert them to values first (Formulas ▸ Convert to values).")
-            row = self.base.row(0)[1:]
-            names, used = [], set()
-            for col, v in zip(self.columns, row):
-                nm = str(v).strip() if v not in (None, "") else col
-                nm, k = (nm or col), 2
-                base = nm
-                while nm in used:
-                    nm = f"{base} {k}"
-                    k += 1
-                used.add(nm)
-                names.append(nm)
+            names = self._names_from_row(self.base.head(2))
             body = self.base.slice(1).drop(RID)
             body.columns = names
-            out = []
-            for nm in names:
-                s = body.get_column(nm)
-                if s.dtype == pl.String and s.null_count() < s.len():
-                    vals = [v for v in s.head(2000).to_list() if v not in (None, "")]
-                    kind = infer_typed(vals)
-                    if kind is not None:
-                        s = _coerce(s.to_list(), kind)[0].alias(nm)
-                    elif vals:
-                        d = body.select(cast_expr(nm, "Date", pl.String).alias(nm)).get_column(nm)
-                        if d.null_count() == s.null_count():
-                            s = d
-                out.append(s)
+            body = body.with_columns(typed_texts(body.select, body.head(2000)))
+            out = body.get_columns()
             if getattr(self, "growable", False):      # a new sheet: leave out its unused columns and rows
                 used = [s for s in out if s.null_count() < s.len()]
                 out = used or out[:1]
@@ -1611,50 +2263,65 @@ class Document:
     def quick_stats(self, col):
         dt = self.schema[col]
         e = pl.col(col)
-        aggs = [e.count().alias("Count")]
+        aggs = agg_exprs("Count", col, dt, "Count")
         if is_numeric(dt):
-            aggs += [e.sum().alias("Sum"), e.mean().alias("Average"), e.min().alias("Min"), e.max().alias("Max")]
-        return self._collect(self._filtered_lazy().select(aggs)).row(0, named=True)
+            aggs += agg_exprs("Sum", col, dt, "Sum") + [e.mean().alias("Average"), e.min().alias("Min"), e.max().alias("Max")]
+        return fit_sums(self._collect(self._filtered_lazy().select(aggs))).row(0, named=True)
 
     def column_stats(self, col):
         self._prepare_read()
         dt = self.schema[col]
         e = pl.col(col)
-        aggs = [pl.len().alias("Rows"), e.count().alias("Non-empty"), e.null_count().alias("Empty"),
-                e.n_unique().alias("Distinct values")]
+        full = e.is_not_null() & (e.cast(pl.String) != "") if is_text(dt) else e.is_not_null()
+        aggs = [pl.len().alias("Rows"), full.sum().alias("Non-empty"), (~full).sum().alias("Empty"),
+                *agg_exprs("Count distinct", col, dt, "Distinct values")]
         if is_numeric(dt):
-            aggs += [e.sum().alias("Sum"), e.mean().alias("Average"), e.median().alias("Median"),
+            aggs += [*agg_exprs("Sum", col, dt, "Sum"), e.mean().alias("Average"), e.median().alias("Median"),
                      e.std().alias("Std dev"), e.min().alias("Min"), e.max().alias("Max"),
                      e.quantile(0.25).alias("25th percentile"), e.quantile(0.75).alias("75th percentile")]
         else:
-            aggs += [e.min().alias("Min"), e.max().alias("Max")]
+            aggs += agg_exprs("Min", col, dt, "Min") + agg_exprs("Max", col, dt, "Max")
             if is_text(dt):
-                aggs += [e.str.len_chars().mean().alias("Average length")]
-        res = self._collect(self._filtered_lazy().select(aggs)).row(0, named=True)
-        top = self._collect(self._filtered_lazy().group_by(col).agg(pl.len().alias("n"))
-                            .sort("n", descending=True).head(10))
+                aggs += [e.cast(pl.String).str.len_chars().mean().alias("Average length")]
+        res = fit_sums(self._collect(self._filtered_lazy().select(aggs))).row(0, named=True)
+        top = self._collect(no_empty_text(self._filtered_lazy(), [col], self.schema).group_by(col).agg(pl.len().alias("\x00n"))
+                            .sort(["\x00n", col], descending=[True, False]).head(10))
         return res, top
 
     def group_by(self, keys, aggs, pivot_col=None):
         """aggs: [(column or ROWS_COL, function name)]. Returns a new DataFrame."""
         self._prepare_read()
         exprs = []
-        for col, fn in aggs:
+        for col, fn in dict.fromkeys(tuple(a) for a in aggs):       # (the same total asked for twice: once)
             if col == ROWS_COL:
                 exprs.append(pl.len().alias("Rows"))
             else:
-                exprs.append(AGG_FUNCS[fn](pl.col(col)).alias(f"{fn} of {col}"))
+                exprs += agg_exprs(fn, col, self.schema[col], f"{fn} of {col}")
         if not exprs:
             exprs = [pl.len().alias("Rows")]
         lf = self._filtered_lazy().drop(RID)
-        if not keys:
-            return self._collect(lf.select(exprs))
+        # (the groups under names of their own: a column may be a group and be added up too)
+        by = {f"\x00{i}": k for i, k in enumerate([*keys, pivot_col] if pivot_col else keys)}
+        lf = lf.with_columns([no_empty_text_expr(k, self.schema[k]).alias(a) for a, k in by.items()])
+        if not keys and not pivot_col:
+            return fit_sums(self._collect(lf.select(exprs)))
         if pivot_col:
-            g = self._collect(lf.group_by(keys + [pivot_col]).agg(exprs[0]))
-            name = g.columns[-1]
-            g = g.with_columns(pl.col(pivot_col).cast(pl.String).fill_null("(blank)"))
-            return g.pivot(on=pivot_col, index=keys, values=name, aggregate_function="first").sort(keys, nulls_last=True)
-        return self._collect(lf.group_by(keys).agg(exprs)).sort(keys, nulls_last=True)
+            n = 2 if len(exprs) > 1 and exprs[1].meta.output_name().endswith(_AS_FLOAT) else 1
+            g = fit_sums(self._collect(lf.group_by(list(by)).agg(exprs[:n])))
+            name, on = g.columns[-1], list(by)[-1]
+            g = g.sort(on, nulls_last=True).with_columns(as_text_expr(pl.col(on), self.schema[pivot_col]).fill_null("(blank)"))
+            idx = list(by)[:-1]
+            g = g.pivot(on=on, index=idx, values=name, aggregate_function="first").sort(idx, nulls_last=True)
+        else:
+            g = fit_sums(self._collect(lf.group_by(list(by)).agg(exprs))).sort(list(by), nulls_last=True)
+        names, taken = {}, {c for c in g.columns if c not in by}
+        for a, k in by.items():
+            if a in g.columns:
+                while k in taken:                    # a value of the pivoted column with the name of a group column
+                    k += " (2)"
+                taken.add(k)
+                names[a] = k
+        return g.rename(names)
 
     def chart_data(self, x, y, agg, kind, max_points=5000):
         """Returns (x_values, y_values, note). y may be ROWS_COL to count rows."""
@@ -1662,7 +2329,8 @@ class Document:
         lf = self._filtered_lazy()
         note = ""
         if kind == "Scatter":
-            df = lf.select(pl.col(x).cast(pl.Float64, strict=False), pl.col(y).cast(pl.Float64, strict=False)).drop_nulls()
+            df = lf.select([pl.col(c).cast(pl.Float64, strict=False).alias(a) for c, a in ((x, "x"), (y, "y"))]) \
+                .filter(pl.col("x").is_finite() & pl.col("y").is_finite())
             n = self._collect(df.select(pl.len())).item()
             if n > max_points:   # every k-th row: cheap even for files on disk
                 step = n // max_points + 1
@@ -1670,21 +2338,23 @@ class Document:
                 note = f"{df.height:,} evenly spaced points of {n:,} rows."
             else:
                 df = self._collect(df)
-            return df[x].to_list(), df[y].to_list(), note
-        val = pl.len().alias("v") if y == ROWS_COL else AGG_FUNCS[agg](pl.col(y)).alias("v")
-        g = lf.group_by(x).agg(val)
+            return df["x"].to_list(), df["y"].to_list(), note
+        val = [pl.len().alias("v")] if y == ROWS_COL else agg_exprs(agg, y, self.schema[y], "v")
+        g = fit_sums(self._collect(lf.with_columns(no_empty_text_expr(x, self.schema[x]).alias("\x00x"))
+                                   .group_by("\x00x").agg(val))).rename({"\x00x": "x"})
         if kind == "Line":
-            g = self._collect(g).sort(x, nulls_last=True)
+            g = g.sort("x", nulls_last=True)
             if g.height > max_points:
                 note = f"Showing the first {max_points:,} of {g.height:,} points."
                 g = g.head(max_points)
         else:
-            g = self._collect(g).sort("v", descending=True, nulls_last=True)
             limit = 12 if kind == "Pie" else 40
             if g.height > limit:
                 note = f"Top {limit} of {g.height:,} groups."
-                g = g.head(limit)
-        return [fmt_value(v) for v in g[x].to_list()], g["v"].to_list(), note
+            g = g.sort(["v", "x"], descending=[True, False], nulls_last=True).head(limit)
+            if kind == "Bar" and not note and not is_text(self.schema[x]):
+                g = g.sort("x", nulls_last=True)             # years and dates in their own order
+        return [fmt_value(v) for v in g["x"].to_list()], g["v"].to_list(), note
 
     @recorded
     def join(self, other_path, left_key, right_key, how, opts=None):
@@ -1696,12 +2366,12 @@ class Document:
             l_on, r_on = left_key, right_key
             ldt, rdt = self.schema[left_key], other.schema[right_key]
             o = other
-            if ldt != rdt:
-                left = left.with_columns(pl.col(left_key).cast(pl.String).alias("__k__"))
-                o = o.with_columns(pl.col(right_key).cast(pl.String).alias("__k__"))
-                l_on = r_on = "__k__"
+            if ldt != rdt:                       # compared as shown: 84 (whole number) = 84.0 (decimal) = "84" (text)
+                left = left.with_columns(as_text_expr(pl.col(left_key), ldt).alias("\x00k"))
+                o = o.with_columns(as_text_expr(pl.col(right_key), rdt).alias("\x00k"))
+                l_on = r_on = "\x00k"
             res = left.join(o, left_on=l_on, right_on=r_on, how=how, suffix=" (2)", coalesce=True)
-            res = res.drop("__k__", strict=False)
+            res = res.drop("\x00k", strict=False)
             if how != "full":
                 res = res.sort(RID, maintain_order=True)
             else:
@@ -1764,8 +2434,11 @@ class Document:
         if 0 < keep < len(cols):                 # unused empty columns at the right are not saved
             self.base = self.base.drop(cols[keep:])
 
+    save_note = ""                        # something to tell the user after saving
+
     def export_excel(self, path, view_only=False):
         from excel_io import EXCEL_MAX_ROWS, write_xlsx
+        self.save_note = ""
         self.commit()
         if not view_only:
             self._trim_empty_tail()
@@ -1777,19 +2450,28 @@ class Document:
         # live row-wise formula columns are written as real Excel formulas when the rows come out in sheet order
         same_order = not view_only and self.view_idx is None and not self.sort_spec
         base = getattr(self, "xlsx_sheet_name", None) or os.path.splitext(os.path.basename(path))[0][:25] or "Sheet"
-        write_xlsx(path, cols, total, chunk, sheet_base=base,
+        report = {}
+        write_xlsx(path, cols, total, chunk, sheet_base=base, report=report,
                    formats=getattr(self, "col_formats", None), table=self._xlsx_table(cols, view_only),
                    hidden=vs.get("hidden"), widths=vs.get("colw"), frozen=vs.get("frozen", (0, 0)),
                    formulas={c: t for c, t in self.formulas.items() if not self.formula_has_agg(c)} if same_order else None,
+                   schema=self.schema, blanks=self._blank_columns() if same_order and self.formulas else (),
                    extra_sheets=getattr(self, "xlsx_extra", None), **self._xlsx_styles(cols, view_only))
+        self.save_note = (f"An Excel cell holds at most 32,767 characters: {report['cut']:,} longer text(s) were shortened "
+                          "in the Excel file. Save as CSV or Parquet to keep them whole.") if report["cut"] else ""
         return total
+
+    def _blank_columns(self) -> set:
+        """The columns that have empty cells."""
+        n = self.base.select(pl.all().exclude(RID).null_count())
+        return {c for c in n.columns if n[c][0]}
 
     def formula_has_agg(self, col):
         agg = getattr(self, "formula_agg", None)
         if agg is not None and col in agg:
             return bool(agg[col])
         try:
-            return bool(self._compile_info(self.formulas[col], self.formula_anchor.get(col) or 0)[1].has_agg)
+            return bool(self._compile_info(self.formulas[col], self.formula_anchor.get(col) or 0, info_only=True)[1].has_agg)
         except Exception:  # noqa: BLE001
             return True
 

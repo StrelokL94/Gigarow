@@ -34,10 +34,10 @@ def load(settings) -> dict:
         d["qat"] = [str(k) for k in cfg["qat"]]
     if isinstance(cfg.get("hidden"), list):
         d["hidden"] = [str(k) for k in cfg["hidden"]]
-    for t in (cfg.get("tabs") or [])[:MAX_TABS]:
+    for t in (cfg["tabs"] if isinstance(cfg.get("tabs"), list) else [])[:MAX_TABS]:
         if isinstance(t, dict) and isinstance(t.get("groups"), list):
             d["tabs"].append({"title": str(t.get("title") or "My tab"),
-                              "groups": [{"title": str(g.get("title") or ""), "items": [str(i) for i in g.get("items", [])]}
+                              "groups": [{"title": str(g.get("title") or ""), "items": [str(i) for i in g.get("items") or []]}
                                          for g in t["groups"] if isinstance(g, dict)]})
     return d
 
@@ -169,7 +169,8 @@ class CustomizeDialog(QDialog):
                 self.cmds.addItem(it)
 
     # ---- right tree
-    def _fill_tree(self, select=None):
+    def _fill_tree(self, select=()):
+        """select: the place to be marked afterwards, as positions in the tree: (2, 0, 5)."""
         self.tree.clear()
         qat = QTreeWidgetItem([tr("Quick Access Toolbar")])
         qat.setData(0, self.ROLE, ("qat",))
@@ -191,6 +192,23 @@ class CustomizeDialog(QDialog):
                     c.setData(0, self.ROLE, ("cmd", k))
                     gn.addChild(c)
         self.tree.expandAll()
+        it = self.tree.invisibleRootItem()
+        for i in select:
+            if not it.childCount():
+                break
+            it = it.child(max(0, min(i, it.childCount() - 1)))
+        if select:
+            self.tree.setCurrentItem(it)
+
+    @staticmethod
+    def _place(it):
+        """Where an item is in the tree, for _fill_tree()."""
+        out = []
+        while it is not None:
+            p = it.parent()
+            out.insert(0, p.indexOfChild(it) if p else it.treeWidget().indexOfTopLevelItem(it))
+            it = p
+        return out
 
     def _cur(self):
         it = self.tree.currentItem()
@@ -224,7 +242,7 @@ class CustomizeDialog(QDialog):
             if not t["groups"]:
                 t["groups"].append({"title": tr("Group"), "items": []})
             t["groups"][-1]["items"] += keys
-        self._fill_tree()
+        self._fill_tree(self._place(it) if it else [0])     # the next command goes to the same place
 
     def remove(self):
         it, d = self._cur()
@@ -237,7 +255,7 @@ class CustomizeDialog(QDialog):
             del self.cfg["tabs"][d[1]]["groups"][d[2]]
         elif d[0] == "tab":
             del self.cfg["tabs"][d[1]]
-        self._fill_tree()
+        self._fill_tree(self._place(it))
 
     def move(self, delta):
         it, d = self._cur()
@@ -254,7 +272,7 @@ class CustomizeDialog(QDialog):
         j = i + delta
         if 0 <= j < len(lst):
             lst[i], lst[j] = lst[j], lst[i]
-            self._fill_tree()
+            self._fill_tree([*self._place(it)[:-1], self._place(it)[-1] + delta])
 
     def new_tab(self):
         if len(self.cfg["tabs"]) >= MAX_TABS:
@@ -262,17 +280,19 @@ class CustomizeDialog(QDialog):
         name, ok = QInputDialog.getText(self, tr("New tab"), tr("Tab name:"), text=tr("My tab"))
         if ok and name.strip():
             self.cfg["tabs"].append({"title": name.strip(), "groups": [{"title": tr("Group"), "items": []}]})
-            self._fill_tree()
+            self._fill_tree([len(self.cfg["tabs"]), 0])
 
     def new_group(self):
         it, d = self._cur()
-        if d is None or d[0] == "qat":
+        if d is not None and d[0] == "cmd":
+            d = it.parent().data(0, self.ROLE)
+        if d is None or d[0] == "qat":                # (no groups in the Quick Access Toolbar)
             return
-        ti = d[1] if d[0] in ("tab", "group") else it.parent().data(0, self.ROLE)[1]
+        ti = d[1]
         name, ok = QInputDialog.getText(self, tr("New group"), tr("Group name:"), text=tr("Group"))
         if ok and name.strip():
             self.cfg["tabs"][ti]["groups"].append({"title": name.strip(), "items": []})
-            self._fill_tree()
+            self._fill_tree([ti + 1, len(self.cfg["tabs"][ti]["groups"]) - 1])
 
     def rename(self):
         it, d = self._cur()
@@ -285,7 +305,7 @@ class CustomizeDialog(QDialog):
                 self.cfg["tabs"][d[1]]["title"] = name.strip()
             else:
                 self.cfg["tabs"][d[1]]["groups"][d[2]]["title"] = name.strip()
-            self._fill_tree()
+            self._fill_tree(self._place(it))
 
     def reset(self):
         self.cfg = default()
